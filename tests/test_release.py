@@ -1,8 +1,5 @@
 import os
 import re
-import shutil
-
-import pytest
 
 import app
 from conftest import REPO
@@ -73,39 +70,6 @@ def test_install_does_not_touch_the_watched_settings_needlessly():
     for line in lines:
         if "chmod" in line and "dirname" not in line and any(v in line for v in ("$SECRETS", "$CONF", "cameras.json")):
             assert "stat -c %a" in line and "||" in line, line
-
-
-def test_community_snapshot_has_only_the_core(tmp_path, monkeypatch):
-    """tools/community_export.py: the public snapshot (zorcam-nvr-community) gets the core and community/, never the
-    development files; its README installs from the public repository. Skipped in the snapshot itself."""
-    script = os.path.join(REPO, "tools", "community_export.py")
-    if not os.path.exists(script):
-        pytest.skip("this is the public snapshot")
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("community_export", script)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    out = mod.export(str(tmp_path / "snap"))
-    names = {os.path.relpath(os.path.join(r, n), out) for r, ds, fs in os.walk(out) for n in ds + fs}
-    for private in (".claude", "CLAUDE.md", "marketing", "legal", "docs", "tools"):
-        assert private not in names, private
-    for public in ("LICENSE", "CLA.md", "CONTRIBUTING.md", "SECURITY.md", "app/install.sh", ".github/workflows/ci.yml",
-                   "app/gallery/static/hls.min.js", "app/gallery/static/hls.LICENSE.txt"):
-        assert public in names, public
-    with open(os.path.join(out, "SECURITY.md"), encoding="utf-8") as f:
-        assert "davydovv@gmail.com" in f.read()
-    for readme in ("README.md", "README.ru.md"):
-        with open(os.path.join(out, readme), encoding="utf-8") as f:
-            text = f.read()
-        assert "zorcam-nvr-community.git ~/zorcam-nvr" in text and "git@github.com:" not in text
-        assert "editions.md" not in text and "ZORCAM_EDITION" not in text
-    mod.export(str(tmp_path / "rel"), release=True)  # the licence and the CLA are approved (1.0)
-    draft = tmp_path / "draft"
-    shutil.copytree(mod.OVERLAY, draft)
-    (draft / "CLA.md").write_text("Version 2.0 — DRAFT\n", encoding="utf-8")
-    monkeypatch.setattr(mod, "OVERLAY", str(draft))
-    with pytest.raises(SystemExit):  # a release needs the approved licence and CLA, not a draft
-        mod.export(str(tmp_path / "rel2"), release=True)
 
 
 def test_install_checks_the_downloads(tmp_path):

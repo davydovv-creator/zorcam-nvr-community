@@ -475,13 +475,18 @@ def test_security_headers_on_every_answer(server, tunnel, cookies):
     answers.append(request(tunnel, "GET", "/login")[:2])
     assert len(answers) >= 12
     import socket
-    with socket.create_connection(("127.0.0.1", server), timeout=5) as sock:  # a request line that cannot be parsed
-        sock.sendall(b"NONSENSE\r\n\r\n")
-        raw = b""
-        while chunk := sock.recv(4096):
-            raw += chunk
-    assert raw.startswith(b"HTTP/1.") and b" 400 " in raw.split(b"\r\n")[0]
-    assert b"X-Content-Type-Options: nosniff" in raw and b"frame-ancestors 'self'" in raw
+    # Malformed HTTP/1.1 must still get headers. Older http.server treats a versionless line as HTTP/0.9.
+    for line in (b"GET / extra HTTP/1.1", b"NONSENSE"):
+        with socket.create_connection(("127.0.0.1", server), timeout=5) as sock:
+            sock.sendall(line + b"\r\n\r\n")
+            raw = b""
+            while chunk := sock.recv(4096):
+                raw += chunk
+        if line == b"NONSENSE" and BaseHTTPRequestHandler.default_request_version == "HTTP/0.9" and raw.startswith(b"<!DOCTYPE"):
+            assert b"Error code: 400" in raw
+            continue
+        assert raw.startswith(b"HTTP/1.") and b" 400 " in raw.split(b"\r\n")[0]
+        assert b"X-Content-Type-Options: nosniff" in raw and b"frame-ancestors 'self'" in raw
     for status, headers in answers:
         assert headers["X-Content-Type-Options"] == "nosniff", status
         assert headers["Referrer-Policy"] == "same-origin", status
@@ -572,10 +577,12 @@ def test_connections_are_limited(monkeypatch):
         deadline = time.time() + 5
         while srv.slots._value and time.time() < deadline:  # both places are taken
             time.sleep(0.02)
-        third = socket.create_connection(("127.0.0.1", port), timeout=5)
-        third.sendall(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
-        assert third.recv(100) == b""  # closed without an answer
-        third.close()
+        assert srv.slots._value == 0
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as third:
+            # Immediate close with unread data can produce TCP reset instead of EOF.
+            with contextlib.suppress(ConnectionResetError, BrokenPipeError):
+                third.sendall(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+                assert third.recv(100) == b""
         held.pop().close()  # one place is free again
         deadline = time.time() + 5
         while not srv.slots._value and time.time() < deadline:
@@ -4162,3 +4169,29 @@ def test_new_camera_page_order(server, cookies):
             "rtsp_user": "", "password": ""}
     status, _h, body = request(server, "POST", "/camera/save", urlencode(form), cookie=cookies["admin"])
     assert status == 400 and 'class="manual"' not in body and 'href="/onvif"' not in body
+
+
+def test_storage_staging_never_enters_gallery_cleanup(tmp_path, monkeypatch):
+    staging = tmp_path / app.zorcam_storage.STAGING_DIR
+    staging.mkdir()
+    target = staging / "recording.part"
+    target.write_bytes(b"copy")
+    os.utime(target, (1, 1))
+    (tmp_path / "front").mkdir()
+    (tmp_path / "front" / "frame.jpg").write_bytes(b"ok")
+    monkeypatch.setattr(app, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(app, "RECORDINGS_STATS", {})
+    app.HEALTH.cleanup()
+    assert target.read_bytes() == b"copy"
+    assert set(app.RECORDINGS_STATS) == {"front"}
+
+
+def test_cleanup_counts_bytes_only_after_last_link(tmp_path):
+    raw = tmp_path / "front"
+    video = tmp_path / "front_videos"
+    raw.mkdir()
+    video.mkdir()
+    snapshot = raw / "trigger_m.jpg"
+    snapshot.write_bytes(b"trigger")
+    os.link(snapshot, video / "trigger.jpg")
+    assert app.free_disk(str(tmp_path), 1) == (2, 7)

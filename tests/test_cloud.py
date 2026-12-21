@@ -358,13 +358,16 @@ def test_health_report(tmp_path, monkeypatch):
     summary = tmp_path / "health.json"
     summary.write_text(json.dumps({"checked": now, "checks": {"disk": {"ok": True},
                                                               "frames:yard": {"ok": False, "text": "no frames yet"}}}))
+    read = zorcam_cloud._read
+    meminfo = "MemTotal: 1048576 kB\nMemAvailable: 524288 kB\n"
+    monkeypatch.setattr(zorcam_cloud, "_read", lambda path: meminfo if path == "/proc/meminfo" else read(path))
     r = zorcam_cloud.health_report("2.6.0", now, cgroups=str(tmp_path / "cg"), health_file=str(summary))
     assert r["version"] == "2.6.0" and r["edition"] == "community"
     assert r["memory_events"] == {"capture": {"high": 12, "max": 0, "oom_kill": 1}}
     assert r["cameras"] == [{"id": "front", "frame_age": 4, "reconnects": 2},
                             {"id": "yard", "frame_age": None, "reconnects": 0}]
     assert r["checks"]["frames:yard"] == {"ok": False, "text": "no frames yet"} and "Secret name" not in json.dumps(r)
-    assert "disk" in r and "mem" in r  # from this machine
+    assert "disk" in r and r["mem"] == {"total_mb": 1024, "available_mb": 512}
     assert r["network"] == net  # how it is connected and the radios: no network name, addresses or interface names
 
 

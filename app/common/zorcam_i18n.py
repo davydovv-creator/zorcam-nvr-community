@@ -360,6 +360,12 @@ STRINGS = {
               "Камер больше, чем тянет это устройство: уменьшите им разрешение видео или отключите часть"},
     "health.event_problem": {"en": "Last problem: {title}", "ru": "Последняя проблема: {title}"},
     "health.event_recovered": {"en": "Recovered: {title}", "ru": "Восстановлено: {title}"},
+    "health.event_camera_outage": {"en": "Camera outage", "ru": "Сбой камер"},
+    "health.event_camera_outage_body": {"en": "No frames from two or more cameras.",
+                                        "ru": "От двух или более камер нет кадров."},
+    "health.event_camera_outage_recovered": {"en": "Camera outage resolved", "ru": "Работа камер восстановлена"},
+    "health.event_camera_outage_recovered_body": {"en": "All affected cameras are sending frames again.",
+                                                  "ru": "Все камеры, на которых был сбой, снова передают кадры."},
     "health.event_disk_cleanup": {"en": "Oldest recordings removed", "ru": "Удалены самые старые записи"},
     "health.disk_cleanup": {
         "en": "less than {limit} free: the oldest recordings are removed automatically ({removed} files, {freed}), "

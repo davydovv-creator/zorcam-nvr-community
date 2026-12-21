@@ -14,7 +14,6 @@ import queue
 import re
 import shutil
 import signal
-import struct
 import subprocess
 import sys
 import threading
@@ -27,6 +26,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 sys.path.insert(1, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "common"))  # запуск из репозитория
 import zorcam_config  # noqa: E402
+from zorcam_media import complete_mp4  # noqa: E402
 from zorcam_i18n import Msg  # noqa: E402
 
 CFG = zorcam_config.load()
@@ -174,6 +174,40 @@ def retry_delay(delay, streamed):
     return RETRY_MIN if streamed >= GOOD_RUN else min(RETRY_MAX, delay * 2)
 
 
+class WriteHistory:
+    """One writer thread and one status reader. Never hold the lock during I/O."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.pending = None
+        self.hours = collections.deque(maxlen=24)
+
+    def begin(self, started):
+        with self.lock:
+            self.pending = started
+
+    def finish(self, finished, ok, timestamp):
+        hour = int(timestamp) // 3600 * 3600
+        with self.lock:
+            elapsed = finished - self.pending
+            self.pending = None
+            if not self.hours or self.hours[-1]["hour"] != hour:
+                self.hours.append(dict(hour=hour, writes=0, slow=0, errors=0, max_ms=0))
+            bucket = self.hours[-1]
+            bucket["writes"] += 1
+            bucket["slow"] += int(elapsed > 1)
+            bucket["errors"] += int(not ok)
+            bucket["max_ms"] = max(bucket["max_ms"], round(elapsed * 1000))
+
+    def sample(self, now):
+        with self.lock:
+            pending = None if self.pending is None else max(0, round((now - self.pending) * 1000))
+            return {"pending_ms": pending, "hours": [row.copy() for row in self.hours]}
+
+
+WRITES = WriteHistory()
+
+
 class Status:
     """Файл состояния для галереи и пинги watchdog для systemd."""
 
@@ -195,6 +229,7 @@ class Status:
         if force or now - self.written >= STATUS_INTERVAL:
             day_ago = now - 86400
             self.data["reconnects"] = [t for t in self.data["reconnects"] if t > day_ago]
+            self.data["snapshot_io"] = WRITES.sample(time.monotonic())
             tmp = STATUS_FILE + ".tmp"
             try:
                 with open(tmp, "w") as f:
@@ -298,23 +333,9 @@ def mp4_complete(path):
     """Есть ли в .mp4 индекс (moov): без него ролик не открывается — ffmpeg не успел дописать файл."""
     try:
         with open(path, "rb") as f:
-            pos = 0
-            for _ in range(32):  # верхний уровень: ftyp, moov, mdat… — по заголовкам, без чтения данных
-                f.seek(pos)
-                head = f.read(8)
-                if len(head) < 8:
-                    return False
-                size, kind = struct.unpack(">I4s", head)
-                if kind == b"moov":
-                    return True
-                if size == 1:  # 64-битный размер следом
-                    size = struct.unpack(">Q", f.read(8))[0]
-                if size < 8:  # 0 — «до конца файла»: moov после него уже нет
-                    return False
-                pos += size
-    except (OSError, struct.error):
-        pass
-    return False
+            return complete_mp4(f, index_only=True)
+    except OSError:
+        return False
 
 
 def failed_frame(poster):
@@ -328,22 +349,27 @@ def failed_frame(poster):
     return out.getvalue()
 
 
+def sync_and_drop(fd):
+    """Только после fdatasync ядро может выбросить чистые страницы. Иначе кэш снимков и роликов
+    доводит сервис до MemoryHigh и тормозит детекторы при медленной SD-карте."""
+    os.fdatasync(fd)
+    try:
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    except OSError:
+        pass  # подсказка ядру необязательна, данные уже записаны
+
+
+def file_version(st):
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
 def drop_cache(*paths):
-    """Записанный файл — на карту и из кэша страниц. Кэш записанных снимков и роликов ядро засчитывает сервису:
-    он дорастал до MemoryHigh (при каждом снимке), и ядро, освобождая его при медленной SD-карте, тормозило
-    детекторы. Файл нужен только галерее и только при просмотре — она прочитает его с карты."""
     for path in paths:
         try:
-            fd = os.open(path, os.O_RDONLY)
-        except OSError:
-            continue
-        try:
-            os.fdatasync(fd)  # грязные страницы не выбрасываются, пока не записаны
-            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            with open(path, "rb", buffering=0) as f:
+                sync_and_drop(f.fileno())
         except OSError:
             pass
-        finally:
-            os.close(fd)
 
 
 def save_failed(poster, name):
@@ -381,16 +407,68 @@ def write_poster(frame, name, box=None):
     вместо ролика. Через временный файл: галерея не прочитает недописанный JPEG. Есть рамка — и <имя>.json
     (если save_event его уже записал, с временем движения, он не перезаписывается)."""
     path = os.path.join(VIDEO_DIR, name + ".jpg")
+    synced = None
     try:
         with open(path + PART, "wb") as f:  # недописанный остаток уберёт recover_clips
             f.write(frame)
-        os.replace(path + PART, path)
-        drop_cache(path)
+            f.flush()
+            os.replace(path + PART, path)
+            try:
+                before = file_version(os.fstat(f.fileno()))
+                sync_and_drop(f.fileno())
+                synced = before
+            except OSError as e:
+                log(f"poster sync error for {name}: {e}")  # повторим после склейки
     except OSError as e:
         log(f"poster error for {name}: {e}")
         return
     if box and not os.path.exists(os.path.join(VIDEO_DIR, name + ".json")):
         write_meta(name, box, None)
+    return synced
+
+
+class PosterWriter(threading.Thread):
+    """Склейка может пропустить повторную синхронизацию только того же неизменённого файла."""
+
+    def __init__(self, frame, name, box):
+        super().__init__(target=self.write, args=(frame, name, box), daemon=True)
+        self.synced = None
+        self.poster = os.path.join(VIDEO_DIR, name + ".jpg")
+
+    def link_snapshot(self, path):
+        """One immutable JPEG for a trigger also due in Timelapse. Only the writer waits, never detection."""
+        self.join(0.05)
+        if self.is_alive() or not self.already_synced(self.poster):
+            return False
+        temporary = path + PART
+        try:
+            os.link(self.poster, temporary, follow_symlinks=False)
+        except OSError:
+            return False
+        # Linking changes ctime. Check the linked inode, size and mtime before publishing.
+        if file_version(os.lstat(temporary))[:4] != self.synced[:4]:
+            os.unlink(temporary)
+            return False
+        os.replace(temporary, path)
+        # link and rename can each update ctime. Only refresh the known inode after publication.
+        try:
+            linked = file_version(os.lstat(path))
+            if linked[:4] == self.synced[:4]:
+                self.synced = linked
+        except OSError:
+            pass  # keep the conservative final sync if the snapshot was already removed
+        return True
+
+    def write(self, frame, name, box):
+        self.synced = write_poster(frame, name, box)
+
+    def already_synced(self, path):
+        if self.synced is None:
+            return False
+        try:
+            return file_version(os.stat(path)) == self.synced
+        except OSError:
+            return False
 
 
 def save_event(poster, name, window, box=None, motion_wall=None, poster_thread=None):
@@ -408,16 +486,23 @@ def save_event(poster, name, window, box=None, motion_wall=None, poster_thread=N
     try:
         if poster_thread is not None:
             poster_thread.join(10)
+            if not isinstance(poster_thread, PosterWriter) or poster_thread.is_alive():
+                poster_thread = None
         if not os.path.exists(poster_path):  # при движении записать не удалось
-            with open(poster_path, "wb") as f:
+            poster_thread = None  # запасной постер всегда синхронизируем
+            fallback = poster_path + ".fallback" + PART
+            with open(fallback, "wb") as f:
                 f.write(poster)
+            os.replace(fallback, poster_path)
         try:
             n, first = stream_clip(window[0], window[1], video_path + PART)
             motion_at = None if motion_wall is None else round(max(0.0, motion_wall - first), 1)
             if box or motion_at is not None:
                 write_meta(name, box, motion_at)
             os.replace(video_path + PART, video_path)
-            drop_cache(video_path, poster_path)
+            drop_cache(video_path)
+            if poster_thread is None or not poster_thread.already_synced(poster_path):
+                drop_cache(poster_path)
             log(f"event saved: {name}.mp4 (stream, {n} segments)")
             return
         except Exception as e:
@@ -462,21 +547,39 @@ def write_snapshots():
     """Поток записи снимков на SD-карту: медленная карта (секунды на запись) не задерживает детектор и push
     о движении, а ошибка записи (например, нет места) не обрывает подключение к камере."""
     error = None
+    last_warning = float("-inf")
     while True:
-        name, frame = SNAPSHOTS.get()
+        name, frame, *trigger = SNAPSHOTS.get()
         path = os.path.join(RAW_DIR, name + ".jpg")
         t0 = time.monotonic()
+        WRITES.begin(t0)
+        ok = False
         try:
-            with open(path, "wb") as f:
-                f.write(frame)
+            if not trigger or not trigger[0].link_snapshot(path):
+                with open(path + PART, "xb") as f:
+                    f.write(frame)
+                    f.flush()
+                    sync_and_drop(f.fileno())
+                os.replace(path + PART, path)
+            ok = True
             error = None
         except OSError as e:
+            try:
+                os.unlink(path + PART)
+            except OSError:
+                pass
             if e.strerror != error:  # строка на причину (например, нет места), а не на каждый снимок
                 log(f"snapshot write error: {e}")
             error = e.strerror
-        if DEBUG and time.monotonic() - t0 > 1:  # медленная SD-карта — первый признак будущего зависания
-            log(f"debug: slow write {name}.jpg: {time.monotonic() - t0:.1f} s")
-        drop_cache(path)
+        finished = time.monotonic()
+        WRITES.finish(finished, ok, datetime.now().timestamp())
+        elapsed = finished - t0
+        if elapsed > 1:
+            if DEBUG:
+                log(f"debug: slow write {name}.jpg: {elapsed:.1f} s")
+            elif finished - last_warning >= 60:
+                last_warning = finished
+                log(f"slow snapshot write: {elapsed:.1f} s (rate limited)")
 
 
 def die_with_parent():
@@ -837,7 +940,7 @@ def run_once(sub=False):
                             rec_box = motion_box(prev_small, curr_small, zone)
                         except Exception as e:
                             log(f"motion box error: {e}")
-                        rec_thread = threading.Thread(target=write_poster, args=(frame, rec_name, rec_box), daemon=True)
+                        rec_thread = PosterWriter(frame, rec_name, rec_box)
                         rec_thread.start()
 
             # снимок на SD раз в FRAME_INTERVAL; если с прошлого сохранённого снимка детектор видел движение — с меткой
@@ -845,7 +948,10 @@ def run_once(sub=False):
             motion_seen = motion_seen or moving
             if SAVE_FRAMES and time.time() - last_saved >= FRAME_INTERVAL:
                 try:
-                    SNAPSHOTS.put_nowait((zorcam_config.frame_name(now, motion_seen), frame))  # пишет write_snapshots
+                    item = (zorcam_config.frame_name(now, motion_seen), frame)
+                    if rec_thread is not None and frame is rec_poster and name == rec_name:
+                        item += (rec_thread,)
+                    SNAPSHOTS.put_nowait(item)
                     last_saved = time.time()
                     motion_seen = False
                     stats["saved"] += 1

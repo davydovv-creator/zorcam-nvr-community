@@ -54,7 +54,7 @@ if ! id "$SVC_USER" >/dev/null 2>&1; then
     ok "created the system user $SVC_USER"
 fi
 # the installing user reads the recordings (du, scp) through the group; the settings stay private (700)
-if [ "$(id -u)" != 0 ] && ! id -nG "$(id -un)" | tr ' ' '\n' | grep -qx "$SVC_USER"; then
+if [ "$(id -u)" != 0 ] && ! id -nG "$(id -un)" | tr ' ' '\n' | grep -x "$SVC_USER" >/dev/null; then
     sudo usermod -aG "$SVC_USER" "$(id -un)"
     ok "$(id -un) added to the group $SVC_USER (reading the recordings; works from the next login)"
 fi
@@ -188,7 +188,11 @@ sudo_copy() {
 
 step "Application files"
 RESTART_CAPTURE=0; RESTART_GALLERY=0; UNITS_CHANGED=0
+copy "$SRC/common/zorcam_media.py"    "$PREFIX/capture/zorcam_media.py" 644 && RESTART_CAPTURE=1 || true
+copy "$SRC/common/zorcam_media.py"    "$PREFIX/gallery/zorcam_media.py" 644 && RESTART_GALLERY=1 || true
+copy "$SRC/common/zorcam_media.py"    "$PREFIX/storage/zorcam_media.py" 644 || true
 copy "$SRC/capture/daemon.py"        "$PREFIX/capture/daemon.py"    755 && RESTART_CAPTURE=1 || true
+copy "$SRC/gallery/gallery_watch.py"  "$PREFIX/gallery/gallery_watch.py" 644 && RESTART_GALLERY=1 || true
 copy "$SRC/gallery/app.py"           "$PREFIX/gallery/app.py"       755 && RESTART_GALLERY=1 || true
 copy "$SRC/gallery/push.py"          "$PREFIX/gallery/push.py"      644 && RESTART_GALLERY=1 || true
 copy "$SRC/gallery/onvif.py"         "$PREFIX/gallery/onvif.py"     644 && RESTART_GALLERY=1 || true
@@ -311,7 +315,7 @@ else
 fi
 
 # ---------------------------------------------------------------- firewall
-if [ "$NO_START" = 0 ] && command -v ufw >/dev/null 2>&1 && sudo ufw status | grep -q "Status: active"; then
+if [ "$NO_START" = 0 ] && command -v ufw >/dev/null 2>&1 && sudo ufw status | grep "Status: active" >/dev/null; then
     step "Firewall (ufw)"
     sudo ufw allow 8555/tcp >/dev/null
     sudo ufw allow 8555/udp >/dev/null
@@ -357,9 +361,9 @@ if [ "$api_up" = 1 ]; then
     # go2rtc connects to each switched-on camera and reports the codec (a switched-off one it does not connect to)
     for id in $(as_svc python3 "$PREFIX/gallery/zorcam_config.py" --camera-ids --enabled); do
         probe="$(curl -fs -m 25 "http://127.0.0.1:1984/api/streams?src=$id&video=all" 2>/dev/null || true)"
-        if echo "$probe" | grep -q '"codec_name": *"h264"'; then
+        if grep -q '"codec_name": *"h264"' <<< "$probe"; then
             ok "camera $id connects, codec H.264"
-        elif echo "$probe" | grep -Eq '"codec_name": *"(hevc|h265)"'; then
+        elif grep -Eq '"codec_name": *"(hevc|h265)"' <<< "$probe"; then
             ok "camera $id connects, codec H.265 (Live: any browser on iPhone and iPad, Safari on Mac; Chrome and Firefox on Android and computers may need H.264)"
         else
             warn "go2rtc could not get the stream of camera $id: check its address, login and password on the Settings page and journalctl -u zorcam-nvr-go2rtc -n 30"
@@ -369,7 +373,7 @@ else
     warn "go2rtc API does not answer: journalctl -u zorcam-nvr-go2rtc -n 30"
 fi
 
-if ss -lnu 2>/dev/null | grep -q ':8555 ' && ss -lnt 2>/dev/null | grep -q ':8555 '; then
+if ss -lnu 2>/dev/null | grep ':8555 ' >/dev/null && ss -lnt 2>/dev/null | grep ':8555 ' >/dev/null; then
     ok "WebRTC listens on port 8555 (TCP and UDP)"
 else
     warn "nothing listens on port 8555"
@@ -380,7 +384,7 @@ code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 http://127.0.0.1/healthz || 
 if [ "$code" = 200 ]; then ok "gallery answers on port 80"
 else warn "gallery does not answer (HTTP $code): journalctl -u zorcam-nvr-gallery -n 30"; fi
 # the tunnel port (TUNNEL_PORT in zorcam_cloud.py): where frpc connects, only on localhost
-if ss -lnt 2>/dev/null | grep -q '127\.0\.0\.1:8081 '; then ok "gallery tunnel port listens on 127.0.0.1:8081 (for the Zorcam cloud)"
+if ss -lnt 2>/dev/null | grep '127\.0\.0\.1:8081 ' >/dev/null; then ok "gallery tunnel port listens on 127.0.0.1:8081 (for the Zorcam cloud)"
 else warn "nothing listens on 127.0.0.1:8081, the tunnel port of the gallery: journalctl -u zorcam-nvr-gallery -n 30"; fi
 
 echo

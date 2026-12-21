@@ -73,7 +73,7 @@ if ask "Remove Zorcam services, program files, go2rtc and firewall rules?"; then
         sudo systemctl restart systemd-journald
         ok "debugging settings removed"
     fi
-    if command -v ufw >/dev/null 2>&1 && sudo ufw status | grep -q "8555"; then
+    if command -v ufw >/dev/null 2>&1 && sudo ufw status | grep "8555" >/dev/null; then
         sudo ufw delete allow 8555/tcp >/dev/null 2>&1 || true
         sudo ufw delete allow 8555/udp >/dev/null 2>&1 || true
         ok "firewall rules for port 8555 removed"

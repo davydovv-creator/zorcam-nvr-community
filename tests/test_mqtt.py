@@ -259,7 +259,8 @@ class FakeBroker:
                 sock, _ = self.server.accept()
             except OSError:
                 return
-            threading.Thread(target=self._serve, args=(sock,), daemon=True).start()
+            # This broker serves one device. Complete its previous will before accepting a reconnect.
+            self._serve(sock)
 
     def _serve(self, sock):
         will, clean = None, False
@@ -294,8 +295,9 @@ class FakeBroker:
                     topic, rest = body[2:2 + n].decode(), body[2 + n:]
                     if qos:
                         pid, rest = rest[:2], rest[2:]
-                        sock.sendall(b"\x40\x02" + pid)
                     self._publish(topic, rest, qos, retain)
+                    if qos:
+                        sock.sendall(b"\x40\x02" + pid)
                 elif ptype == mqtt.PINGREQ:
                     self.events.append(("ping",))
                     sock.sendall(b"\xd0\x00")
@@ -352,7 +354,7 @@ class FakeBroker:
                 sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-            sock.close()
+            # The serving thread owns close(). Closing here can race with its blocked recv().
 
     def connects(self):
         return [e[1] for e in self.events if e[0] == "connect"]
@@ -447,9 +449,16 @@ def test_reconnects_after_a_break_and_sends_the_current_state_only(broker, runni
     m.motion("front")
     assert until(lambda: broker.retained.get("zorcam/box/front/motion") == b"ON")
     broker.drop()
-    assert until(lambda: broker.retained.get("zorcam/box/status") == b"offline")  # the last will
-    assert until(lambda: len(broker.connects()) == 2 and broker.retained.get("zorcam/box/status") == b"online")
-    assert until(lambda: broker.retained.get("zorcam/box/front/motion") == b"ON")
+    # A 50 ms reconnect can overwrite the retained will between two polls. Check the actual sequence.
+    topic = "zorcam/box/status"
+    assert until(lambda: broker.published(topic) == [b"online", b"online"])
+    assert [event for event in list(broker.events) if event[0] in ("will", "publish") and event[1] == topic] == [
+        ("publish", topic, b"online", 1, True),
+        ("will", topic, b"offline", 1, True),
+        ("publish", topic, b"online", 1, True),
+    ]
+    assert len(broker.connects()) == 2 and broker.retained[topic] == b"online"
+    assert until(lambda: broker.published("zorcam/box/front/motion") == [b"OFF", b"ON", b"ON"])
     # the same again, with the motion that ended while the broker was away: no old events, only the state now
     broker.connack = 3  # the broker is "unavailable" for a while
     broker.drop()

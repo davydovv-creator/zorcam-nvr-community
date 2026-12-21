@@ -15,7 +15,9 @@ import json
 import re
 import secrets
 import shutil
+import stat
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -34,6 +36,7 @@ import zorcam_users  # noqa: E402
 import onvif  # noqa: E402
 import zorcam_cloud  # noqa: E402
 import brand  # noqa: E402
+import gallery_watch  # noqa: E402
 import zorcam_storage  # noqa: E402
 import yandex  # noqa: E402
 import mqtt  # noqa: E402
@@ -58,7 +61,7 @@ except ImportError as e:
 
 DEBUG = os.environ.get("ZORCAM_DEBUG") == "1"  # app/debug.sh on
 CHILD_ENV = {k: v for k, v in os.environ.items() if k != "NOTIFY_SOCKET"}  # иначе systemctl шлёт свой статус в наш сокет
-VERSION = "0.5.4"  # номер релиза; меняется вместе с CHANGELOG.md и тегом X.Y.Z
+VERSION = "0.5.5"  # номер релиза; меняется вместе с CHANGELOG.md и тегом X.Y.Z
 
 
 def installed_build():
@@ -111,7 +114,6 @@ RECORDINGS_STATS = {}
 FREE_MARGIN_MB = 512
 LANG_SETTING = CFG.get("language", "language")  # auto — язык устройства (Accept-Language), иначе en или ru
 PUSH_COOLDOWN = CFG.get("notifications", "motion_cooldown")  # сек: не чаще одного уведомления о движении
-HEALTH_URL = "http://127.0.0.1:%d/healthz"
 # счётчик high в memory.events: сколько раз ядро притормаживало процессы детектора у его MemoryHigh;
 # растёт — детекторам не хватает памяти, они теряют кадры и переподключаются (камер больше, чем тянет Pi)
 CAPTURE_MEMORY_EVENTS = "/sys/fs/cgroup/system.slice/zorcam-nvr-capture.service/memory.events"
@@ -319,12 +321,16 @@ def check_session(token):
     if not token:
         return None, None, False
     key = _token_key(token)
-    now = time.time()
     with _sessions_lock:
         sess = SESSIONS.get(key)
-        if sess is None:
+    if sess is None:
+        return None, None, False
+    # A slow users.json read must not serialize all sessions. Logout or revocation wins the race.
+    role = zorcam_users.role_of(sess["user"])
+    with _sessions_lock:
+        if SESSIONS.get(key) is not sess:
             return None, None, False
-        role = zorcam_users.role_of(sess["user"])
+        now = time.time()
         if sess["exp"] < now or role is None:  # истекла или пользователь удалён
             del SESSIONS[key]
             _save_sessions()
@@ -380,6 +386,21 @@ def motion_push(cam_id, body, at=None):
     }, log, users=users)
     log(f"motion push {cam_id}: delivered to {delivered} of {total} subscriptions"
         + ("" if total else f" (none of users who can see the camera: {', '.join(sorted(users)) or '-'})"))
+
+
+def camera_outage_push(title, body):
+    admin = zorcam_users.ADMIN
+    if PUSH is None or zorcam_users.load().get(admin, {}).get("role") != "admin":
+        return
+
+    def message(subscription):
+        lang = push_lang(subscription)
+        return {"title": title.text(lang), "body": body.text(lang), "tag": "camera-outage",
+                "url": "/settings?tab=status"}
+
+    delivered, total = PUSH.send_all(message, lambda _: None, users={admin})
+    if delivered < total:
+        log(f"camera outage push: delivered to {delivered} of {total} subscriptions")
 
 
 _cloud_sessions = {}  # пользователь галереи -> сессия входа через облако
@@ -892,7 +913,7 @@ self.addEventListener('notificationclick', function(e) {
       var c = list[i];
       if (new URL(c.url).origin !== self.location.origin) continue;
       // the gallery is open: a push with a moment (at) goes there, the others just switch to Live
-      if (new URL(c.url).pathname === '/' && !new URL(url).searchParams.has('at')) {
+      if (new URL(c.url).pathname === '/' && new URL(url).pathname === '/' && !new URL(url).searchParams.has('at')) {
         c.postMessage({ type: 'open-live' });  // the gallery is already open: switch to Live
         return c.focus();
       }
@@ -1690,7 +1711,8 @@ def fmt_bytes(n, lang):
 def record_files(base):
     """(время изменения, путь, байт) всех записей всех камер; недописанные .part не трогаются."""
     try:
-        dirs = [e.path for e in os.scandir(base) if e.is_dir()]
+        dirs = [e.path for e in os.scandir(base)
+                if e.name != zorcam_storage.STAGING_DIR and e.is_dir(follow_symlinks=False)]
     except OSError:
         return
     for d in dirs:
@@ -1723,7 +1745,8 @@ def free_disk(base, need, batch=2000):
                              if os.path.basename(os.path.dirname(path)).endswith("_videos") else [])
             for p in pair:
                 try:
-                    size = os.stat(p).st_size
+                    info = os.stat(p, follow_symlinks=False)
+                    size = info.st_size if info.st_nlink == 1 else 0
                     os.remove(p)
                 except OSError:
                     continue
@@ -1737,11 +1760,13 @@ def free_disk(base, need, batch=2000):
 
 # ---------------------------------------------------------------- мониторинг
 
-class Health:
-    """Раз в check_interval: состояние камеры, сервисов, диска, температуры (push о них не шлём — только «Состояние»).
-    Там же — очистка старых кадров и роликов по срокам каждой камеры. Названия проверок — check.<ключ> в zorcam_i18n."""
+CAMERA_OUTAGE_FILE = "/dev/shm/zorcam_camera_outage.json"
 
-    def __init__(self):
+
+class Health:
+    """Check camera and device health, notify the admin of multi-camera outages, and prune expired recordings."""
+
+    def __init__(self, *, outage_file=CAMERA_OUTAGE_FILE):
         self.lock = threading.Lock()
         self.started = time.time()
         self.checks = {}      # ключ -> (ok, Msg)
@@ -1750,6 +1775,115 @@ class Health:
         self.checked = None
         self.interval = max(10, CFG.get("health", "check_interval"))
         self.memory_high = None  # (счётчик high, время) прошлой проверки
+        self.outage_file = os.fspath(outage_file)
+        self.outage_since = None
+        self.outage_pending = set()
+        self.outage_push_lock = threading.Lock()
+        self.outage_push_queue = collections.deque(maxlen=8)
+        self.outage_push_running = False
+        self.load_outage()
+
+    def load_outage(self):
+        def open_state(path, flags):
+            return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+
+        try:
+            with open(self.outage_file, encoding="utf-8", opener=open_state) as f:
+                info = os.fstat(f.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                    return
+                state = json.loads(f.read(65536))
+        except (OSError, ValueError, RecursionError):
+            return
+        if not isinstance(state, dict):
+            return
+        since, pending = state.get("since"), state.get("pending")
+        if (type(since) not in (int, float) or not 0 < since < 253402300800
+                or not isinstance(pending, list) or not pending
+                or not all(isinstance(key, str) and key.startswith("frames:") for key in pending)):
+            return
+        self.outage_since = since
+        self.outage_pending = set(pending)
+        self.record_outage_event(since, recovered=False)
+
+    def save_outage(self):
+        temporary = None
+        try:
+            if self.outage_since is None:
+                os.unlink(self.outage_file)
+                return
+            state = {"since": self.outage_since, "pending": sorted(self.outage_pending)}
+            directory = os.path.dirname(os.path.abspath(self.outage_file))
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory,
+                                             prefix=".zorcam_camera_outage.", delete=False) as f:
+                temporary = f.name
+                json.dump(state, f)
+            os.replace(temporary, self.outage_file)
+            temporary = None
+        except FileNotFoundError:
+            if self.outage_since is not None:
+                log("camera outage: temporary state is unavailable")
+        except OSError:
+            log("camera outage: temporary state is unavailable")
+        finally:
+            if temporary is not None:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+
+    def record_outage_event(self, now, recovered):
+        key = "health.event_camera_outage_recovered" if recovered else "health.event_camera_outage"
+        title, body = Msg(key), Msg(key + "_body")
+        self.events.appendleft((now, title, body, recovered))
+        return title, body
+
+    def evaluate_outage(self, checks, fresh_frames, now):
+        """Health.lock is held. Grace periods and removal do not confirm a camera's recovery."""
+        overdue = {key for key, (ok, _) in checks.items() if key.startswith("frames:") and not ok}
+        if self.outage_since is None:
+            if len(overdue) < 2:
+                return None
+            self.outage_since, self.outage_pending = now, overdue
+            self.save_outage()
+            return self.record_outage_event(now, recovered=False)
+
+        # Keep temporarily disabled cameras while at least one enabled camera still needs a fresh frame.
+        pending = (self.outage_pending - fresh_frames) | overdue
+        if pending & checks.keys():
+            if pending != self.outage_pending:
+                self.outage_pending = pending
+                self.save_outage()
+        else:
+            self.outage_since, self.outage_pending = None, set()
+            self.save_outage()
+            if not pending:
+                return self.record_outage_event(now, recovered=True)
+        return None
+
+    def queue_outage_push(self, title, body):
+        if PUSH is None:
+            return
+        with self.outage_push_lock:
+            if len(self.outage_push_queue) == self.outage_push_queue.maxlen:
+                log("camera outage push: delivery queue is full")
+                return
+            self.outage_push_queue.append((title, body))
+            if not self.outage_push_running:
+                threading.Thread(target=self.send_outage_pushes, daemon=True).start()
+                self.outage_push_running = True
+
+    def send_outage_pushes(self):
+        while True:
+            with self.outage_push_lock:
+                if not self.outage_push_queue:
+                    self.outage_push_running = False
+                    return
+                title, body = self.outage_push_queue.popleft()
+            try:
+                camera_outage_push(title, body)
+            except Exception:
+                log("camera outage push: delivery failed")
 
     def capture_status(self, cam_id):
         try:
@@ -1758,11 +1892,12 @@ class Health:
         except (OSError, ValueError):
             return None
 
-    def run_checks(self):
+    def run_checks(self, *, fresh_frames=None):
         now = time.time()
         checks = {}
         limit = CFG.get("health", "no_frames_seconds")
         for cam in (c for c in cameras() if c.get("enabled", True)):  # кадры каждой включённой камеры: ключ frames:<id>
+            key = "frames:" + cam["id"]
             st = self.capture_status(cam["id"])
             last = (st or {}).get("last_frame")
             err = capture_error(st)
@@ -1773,12 +1908,13 @@ class Health:
                            ago=lambda lang, age=age: fmt_ago(age, lang))
                 if age > limit and err:
                     text = Msg("health.with_error", text=text, error=err)
-                checks["frames:" + cam["id"]] = (age <= limit, text)
+                checks[key] = (age <= limit, text)
+                if age <= limit and fresh_frames is not None:
+                    fresh_frames.add(key)
             else:
                 waited = now - max(self.started, (st or {}).get("started") or 0)
                 text = Msg("health.no_frames_yet")
-                checks["frames:" + cam["id"]] = (waited <= limit,
-                                                 Msg("health.with_error", text=text, error=err) if err else text)
+                checks[key] = (waited <= limit, Msg("health.with_error", text=text, error=err) if err else text)
 
         # оба сервиса одним вызовом systemctl, по строке на сервис; пусто — systemctl недоступен (запуск не на Pi)
         states = run_quiet(["systemctl", "is-active", "zorcam-nvr-capture", "zorcam-nvr-go2rtc"]).split()
@@ -1819,24 +1955,33 @@ class Health:
             return True, Msg("health.memory_ok")
         return False, Msg("health.memory_short", n=n, minutes=minutes)
 
-    def evaluate(self, checks):
+    def evaluate(self, checks, *, fresh_frames=frozenset()):
         now = time.time()
         with self.lock:
+            outage_was_active = self.outage_since is not None
+            notification = self.evaluate_outage(checks, fresh_frames, now)
+            group_camera_events = outage_was_active or self.outage_since is not None
             self.checks, self.checked = checks, now
             for key in [k for k in self.problems if k not in checks]:  # удалённая камера: её проблем больше нет
                 del self.problems[key]
             for key, (ok, text) in checks.items():
-                title = check_title(key)
+                separate_event = not (group_camera_events and key.startswith("frames:"))
                 prob = self.problems.get(key)
                 if not ok and prob is None:
                     self.problems[key] = {"since": now}
-                    self.events.appendleft((now, Msg("health.event_problem", title=title), text, False))
+                    if separate_event:
+                        title = Msg("health.event_problem", title=check_title(key))
+                        self.events.appendleft((now, title, text, False))
                     log(f"health: problem {key}: {text}")
                 elif ok and prob is not None:
                     del self.problems[key]
-                    self.events.appendleft((now, Msg("health.event_recovered", title=title), text, True))
+                    if separate_event:
+                        title = Msg("health.event_recovered", title=check_title(key))
+                        self.events.appendleft((now, title, text, True))
                     log(f"health: recovered {key}: {text}")
             self.write_summary(checks, now)
+        if notification:
+            self.queue_outage_push(*notification)
 
     def write_summary(self, checks, now):
         """Итог проверок для отчёта в админку облака (zorcam-nvr-cloud читает его раз в час): только ключи, итог и
@@ -1863,7 +2008,8 @@ class Health:
             ages[raw_dir], ages[video_dir] = cam["frames_days"] * 86400, cam["videos_days"] * 86400
         now = time.time()
         try:
-            dirnames = [e.name for e in os.scandir(BASE_DIR) if e.is_dir()]
+            dirnames = [e.name for e in os.scandir(BASE_DIR)
+                        if e.name != zorcam_storage.STAGING_DIR and e.is_dir(follow_symlinks=False)]
         except OSError:
             dirnames = []
         for dirname in dirnames:
@@ -1885,8 +2031,8 @@ class Health:
                             size += st.st_size
                         except OSError:
                             pass
-            except FileNotFoundError:
-                pass
+            except OSError:
+                continue
             RECORDINGS_STATS[dirname] = (count, size, time.time())
 
     def free_space(self):
@@ -1917,7 +2063,9 @@ class Health:
                     self.cleanup()
                     cleaned = time.time()
                 self.free_space()
-                self.evaluate(self.run_checks())
+                fresh_frames = set()
+                checks = self.run_checks(fresh_frames=fresh_frames)
+                self.evaluate(checks, fresh_frames=fresh_frames)
             except Exception as e:
                 log(f"health check error: {e}")
             time.sleep(self.interval)
@@ -1946,19 +2094,10 @@ def config_watch_loop():
             return
 
 
-def watchdog_loop():
-    """Пинг systemd watchdog, только пока HTTP-сервер галереи отвечает."""
-    if not os.environ.get("NOTIFY_SOCKET"):
-        return
-    zorcam_config.sd_notify("READY=1")
-    while True:
-        try:
-            with urllib.request.urlopen(HEALTH_URL % PORT, timeout=10) as r:
-                if r.status == 200:
-                    zorcam_config.sd_notify("WATCHDOG=1")
-        except (urllib.error.URLError, OSError):
-            pass
-        time.sleep(20)
+def watchdog_loop(activity):
+    if os.environ.get("NOTIFY_SOCKET"):
+        gallery_watch.Watchdog(activity, lambda: gallery_watch.probe(PORT, SESSION_COOKIE),
+                               zorcam_config.sd_notify, log).loop()
 
 
 def cpu_temp():
@@ -3261,11 +3400,22 @@ class Handler(BaseHTTPRequestHandler):
         self.status_code = code
 
     def handle_one_request(self):
+        try:
+            self._handle_tracked_request()
+        finally:
+            self.server.activity.finish()
+
+    def _handle_tracked_request(self):
         if not DEBUG:
             return super().handle_one_request()
         # requestline остаётся от прошлого запроса: без сброса закрытие keep-alive попадало в журнал повтором с кодом None
         start, self.status_code, self.requestline = time.monotonic(), None, ""
         super().handle_one_request()
+        # Avoid thousands of routine loopback probe lines per day in the persistent debug journal.
+        if (self.status_code in (200, 303) and self.client_address[0] == "127.0.0.1"
+                and not self.server.tunnel and self.path in ("/healthz", "/login")
+                and self.headers.get("User-Agent") == gallery_watch.PROBE_AGENT):
+            return
         if getattr(self, "requestline", ""):  # app/debug.sh on: каждый запрос с кодом и временем ответа
             path = mask_share(self.requestline.rsplit(" ", 1)[0])  # токен ссылки в журнал не попадает
             log(f"debug: {path} -> {self.status_code} in {time.monotonic() - start:.3f} s "
@@ -3275,6 +3425,9 @@ class Handler(BaseHTTPRequestHandler):
         self._identity = None  # вход через облако считается заново для каждого запроса
         self.share = False
         ok = super().parse_request()
+        if ok:
+            # Do not count idle keep-alive or receipt of headers as processing time.
+            self.server.activity.begin()
         REQUEST.cloud = ok and self.via_cloud()
         return ok
 
@@ -3360,7 +3513,8 @@ class Handler(BaseHTTPRequestHandler):
         # длину; ответ с телом неизвестной длины — закрытие соединения; POST — тоже (обработчик мог не прочитать тело
         # запроса, остаток стал бы «следующим запросом»)
         code = self.status_code or 0
-        close = self.command == "POST"
+        # Under pressure let existing responses finish, without keeping the slot idle afterwards.
+        close = self.command == "POST" or self.server.activity.busy()
         if not self.sized and self.command != "HEAD":
             if code in (301, 302, 303, 307, 308, 416):
                 self.send_header("Content-Length", "0")
@@ -3566,7 +3720,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(MANIFEST)
             return
 
-        if path == "/healthz":  # для systemd watchdog; без авторизации, ничего не раскрывает
+        if path == "/healthz":  # cheap public liveness check, no session access
             body = b"ok"
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
@@ -5049,10 +5203,11 @@ class Server(ThreadingHTTPServer):
     def __init__(self, address, handler, tunnel=False):
         self.tunnel = tunnel  # туннельный порт: см. Handler.on_tunnel
         self.slots = threading.BoundedSemaphore(self.max_connections)
+        self.activity = gallery_watch.Activity("tunnel" if tunnel else "lan", self.max_connections)
         super().__init__(address, handler)
 
     def exempt(self, client_address):
-        """Сам Pi на порту 80 (проверка /healthz для watchdog systemd, детектор) мимо лимита: иначе соединения из
+        """Сам Pi на порту 80 (проверка /login для watchdog systemd, детектор) мимо лимита: иначе соединения из
         сети, занявшие все места, остановили бы WATCHDOG=1 и systemd перезапустил бы галерею. Туннельный порт
         целиком приходит с 127.0.0.1 (frpc), там лимит действует для всех."""
         if self.tunnel:
@@ -5069,11 +5224,14 @@ class Server(ThreadingHTTPServer):
         if self.exempt(client_address):
             return super().process_request(request, client_address)
         if not self.slots.acquire(blocking=False):
+            self.activity.reject()
             self.shutdown_request(request)
             return
+        self.activity.connection(1)
         try:
             super().process_request(request, client_address)
         except BaseException:
+            self.activity.connection(-1)
             self.slots.release()
             raise
 
@@ -5082,6 +5240,7 @@ class Server(ThreadingHTTPServer):
             super().process_request_thread(request, client_address)
         finally:
             if not self.exempt(client_address):
+                self.activity.connection(-1)
                 self.slots.release()
 
     def handle_error(self, request, client_address):
@@ -5097,7 +5256,6 @@ if __name__ == "__main__":
         log(f"config: {e}")
     threading.Thread(target=prune_thumbs, daemon=True).start()
     threading.Thread(target=HEALTH.loop, daemon=True).start()
-    threading.Thread(target=watchdog_loop, daemon=True).start()
     threading.Thread(target=config_watch_loop, daemon=True).start()
     if YANDEX is not None:
         threading.Thread(target=YANDEX.loop, daemon=True).start()
@@ -5106,9 +5264,13 @@ if __name__ == "__main__":
     threading.Thread(target=cloud_event_loop, daemon=True).start()
     threading.Thread(target=stun.loop, args=(log,), daemon=True).start()
     # туннель облака — отдельный порт только на localhost; заголовкам облака и адресам Яндекса галерея верит только там
+    server = Server(("0.0.0.0", PORT), Handler)
+    activity = [server.activity]
     try:
         tunnel_server = Server(("127.0.0.1", TUNNEL_PORT), Handler, tunnel=True)
+        activity.append(tunnel_server.activity)
         threading.Thread(target=tunnel_server.serve_forever, daemon=True).start()
     except OSError as e:  # порт занят: без облака можно жить, без галереи дома — нет
         log(f"tunnel port {TUNNEL_PORT} is not available, the cloud cannot reach the gallery: {e}")
-    Server(("0.0.0.0", PORT), Handler).serve_forever()
+    threading.Thread(target=watchdog_loop, args=(activity,), daemon=True).start()
+    server.serve_forever()

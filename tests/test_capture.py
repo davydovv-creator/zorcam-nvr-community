@@ -3,12 +3,22 @@ import io
 import queue
 import json
 import os
+import sys
 import time
 from pathlib import Path
 
 import pytest
 
 import daemon
+
+
+@pytest.fixture(autouse=True)
+def portable_cache_helpers(monkeypatch):
+    """macOS has no Linux page-cache hints. Keep the actual syscalls in Linux CI."""
+    if sys.platform == "darwin":
+        monkeypatch.setattr(os, "fdatasync", os.fsync, raising=False)
+        monkeypatch.setattr(os, "POSIX_FADV_DONTNEED", 4, raising=False)
+        monkeypatch.setattr(os, "posix_fadvise", lambda fd, offset, length, advice: None, raising=False)
 
 
 def test_keyframe_rate_is_the_median_interval():
@@ -118,7 +128,7 @@ def test_snapshots_are_written_off_the_detector_loop(tmp_path, monkeypatch):
     assert wait_until(lambda: (tmp_path / "a.jpg").exists())
     monkeypatch.setattr(daemon, "RAW_DIR", str(tmp_path / "missing"))
     for name in ("b", "c", "d"):
-        daemon.SNAPSHOTS.put((name, b"jpg"))
+        daemon.SNAPSHOTS.put((name, b"jpg"), timeout=5)
     assert wait_until(lambda: daemon.SNAPSHOTS.empty() and logged)
     time.sleep(0.1)
     assert (tmp_path / "a.jpg").read_bytes() == b"jpg-a"
@@ -233,6 +243,7 @@ def test_clip_sound_only_for_aac_with_the_flag_on(monkeypatch):
         assert daemon.clip_audio("yard", on) is False  # G.711, Opus, no sound, go2rtc not answering: video only
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="PR_SET_PDEATHSIG requires the Linux kernel")
 def test_stream_recorder_dies_with_the_camera_process(tmp_path):
     """The stream ffmpeg writes files, not a pipe: without PR_SET_PDEATHSIG it would outlive a camera process
     killed by the supervisor."""
@@ -272,29 +283,114 @@ def test_stream_recorder_dies_with_the_camera_process(tmp_path):
 def test_written_files_leave_the_page_cache(tmp_path, monkeypatch):
     """The cache of written snapshots and clips counts toward the service memory: it filled MemoryHigh at every
     snapshot. A written file is flushed and dropped from the cache (the gallery reads it from the card)."""
-    import queue
-    import threading
-    import time
     dropped = []
     monkeypatch.setattr(daemon.os, "posix_fadvise", lambda fd, off, n, advice: dropped.append(advice))
     (tmp_path / "a.jpg").write_bytes(b"x")
     daemon.drop_cache(str(tmp_path / "a.jpg"), str(tmp_path / "missing.jpg"))
     assert dropped == [daemon.os.POSIX_FADV_DONTNEED]
-    monkeypatch.setattr(daemon, "RAW_DIR", str(tmp_path))
-    monkeypatch.setattr(daemon, "SNAPSHOTS", queue.Queue(maxsize=2))
     synced = []
-    monkeypatch.setattr(daemon, "drop_cache", lambda *paths: synced.extend(paths))
-    threading.Thread(target=daemon.write_snapshots, daemon=True).start()
-    daemon.SNAPSHOTS.put(("b", b"jpg"))
-    for _ in range(100):
-        if synced:
-            break
-        time.sleep(0.02)
-    assert synced == [str(tmp_path / "b.jpg")]
+    monkeypatch.setattr(daemon, "drop_cache", synced.append)
     monkeypatch.setattr(daemon, "VIDEO_DIR", str(tmp_path))
     monkeypatch.setattr(daemon, "stream_clip", lambda start, end, path: open(path, "wb").close() or (4, 98))
     daemon.save_event(b"k1", "clip", (100.0, 113.0))
     assert synced[-2:] == [str(tmp_path / "clip.mp4"), str(tmp_path / "clip.jpg")]
+
+
+def test_snapshot_sync_uses_writer_and_includes_card_latency(tmp_path, monkeypatch):
+    """Flush before fdatasync on the actual writer. Failed sync or cache hints must not stop later snapshots."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(daemon, "RAW_DIR", str(tmp_path))
+    monkeypatch.setattr(daemon, "DEBUG", True)
+    names = iter([("a", b"first"), ("b_m", b"second"), ("c", b"third")])
+    monkeypatch.setattr(daemon, "SNAPSHOTS", SimpleNamespace(get=lambda: next(names)))
+    now = [0.0]
+    monkeypatch.setattr(daemon, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    calls, logged = [], []
+    monkeypatch.setattr(daemon, "log", logged.append)
+    real_open = open
+
+    def writer(path, mode):
+        f = real_open(path, mode)
+        calls.append(("open", f))
+        return f
+
+    def sync(fd):
+        f = calls[-1][1]
+        assert not f.closed and f.fileno() == fd
+        data = Path(f.name).read_bytes()
+        calls.append(("sync", data))
+        if data == b"first":
+            raise OSError(5, "Input/output error")
+        if data == b"second":
+            now[0] += 2
+
+    def advise(fd, offset, length, advice):
+        assert (offset, length, advice) == (0, 0, os.POSIX_FADV_DONTNEED)
+        calls.append(("drop", calls[-1][1]))
+        if calls[-1][1] == b"second":
+            raise OSError(22, "Unsupported hint")
+
+    monkeypatch.setattr(daemon, "open", writer, raising=False)
+    monkeypatch.setattr(os, "fdatasync", sync)
+    monkeypatch.setattr(os, "posix_fadvise", advise)
+    with pytest.raises(StopIteration):
+        daemon.write_snapshots()
+    assert len([op for op, _ in calls if op == "open"]) == 3
+    assert [v for op, v in calls if op == "sync"] == [b"first", b"second", b"third"]
+    assert [v for op, v in calls if op == "drop"] == [b"second", b"third"]
+    assert len(logged) == 2 and logged[0].startswith("snapshot write error:")
+    assert logged[1] == "debug: slow write b_m.jpg: 2.0 s"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["b_m.jpg", "c.jpg"]
+
+
+@pytest.mark.parametrize("case", ["ok", "sync_failed", "replaced", "modified", "removed", "timeout", "plain_thread"])
+def test_final_sync_skips_only_the_same_flushed_poster(tmp_path, monkeypatch, case):
+    """A slow, failed or replaced poster must still be flushed along with the completed clip."""
+    monkeypatch.setattr(daemon, "VIDEO_DIR", str(tmp_path))
+    poster = tmp_path / "event.jpg"
+    video = tmp_path / "event.mp4"
+    synced = []
+
+    def sync(fd):
+        synced.append(os.fstat(fd).st_ino)
+        if case == "sync_failed" and len(synced) == 1:
+            raise OSError(5, "Input/output error")
+
+    def clip(start, end, path):
+        if case == "replaced":
+            other = tmp_path / "other.jpg"
+            other.write_bytes(b"second")
+            other.replace(poster)
+        if case == "modified":
+            poster.write_bytes(b"changed")
+        Path(path).write_bytes(b"mp4")
+        return 2, start
+
+    monkeypatch.setattr(os, "fdatasync", sync)
+    monkeypatch.setattr(os, "posix_fadvise", lambda *args: None)
+    monkeypatch.setattr(daemon, "stream_clip", clip)
+    writer = daemon.PosterWriter(b"first", "event", None)
+    writer.start()
+    writer.join(5)
+    assert not writer.is_alive()
+    assert synced == [poster.stat().st_ino]
+    if case == "removed":
+        poster.unlink()
+    if case == "timeout":
+        monkeypatch.setattr(writer, "is_alive", lambda: True)
+    if case == "plain_thread":
+        import threading
+        writer = threading.Thread()
+        writer.start()
+
+    daemon.save_event(b"fallback", "event", (10.0, 20.0), poster_thread=writer)
+    expected = [video.stat().st_ino]
+    if case != "ok":
+        expected.append(poster.stat().st_ino)
+    assert synced[1:] == expected
+    assert poster.read_bytes() == {"replaced": b"second", "modified": b"changed", "removed": b"fallback"}.get(case, b"first")
+    assert video.read_bytes() == b"mp4"
 
 
 def test_stream_recorder_recreates_its_buffer_directory(tmp_path, monkeypatch):
@@ -803,3 +899,104 @@ def test_motion_signal_carries_the_shared_secret(monkeypatch):
         assert seen == [("/internal/motion", token, {"name": "20260926_120000_000", "camera": "front"})]
     finally:
         srv.shutdown()
+
+
+def test_slow_snapshots_are_rate_limited_outside_debug(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    names = iter([("one", b"a"), ("two", b"b"), ("three", b"c")])
+    times = iter((0, 3, 5, 7, 62, 65))
+    logs = []
+    monkeypatch.setattr(daemon, "RAW_DIR", str(tmp_path))
+    monkeypatch.setattr(daemon, "DEBUG", False)
+    monkeypatch.setattr(daemon, "SNAPSHOTS", SimpleNamespace(get=lambda: next(names)))
+    monkeypatch.setattr(daemon, "time", SimpleNamespace(monotonic=lambda: next(times)))
+    monkeypatch.setattr(daemon, "log", logs.append)
+    with pytest.raises(StopIteration):
+        daemon.write_snapshots()
+    assert logs == ["slow snapshot write: 3.0 s (rate limited)"] * 2
+    assert len(list(tmp_path.glob("*.jpg"))) == 3
+
+
+def test_snapshot_history_boundaries_and_errors(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    history = daemon.WriteHistory()
+    for hour in range(1, 26):
+        history.begin(10)
+        history.finish(10.050, True, hour * 3600)
+    history.begin(20)
+    history.finish(21.001, False, 25 * 3600 + 1)
+    history.begin(30)
+    summary = history.sample(33)
+    assert summary["pending_ms"] == 3000
+    assert len(summary["hours"]) == 24
+    assert summary["hours"][0]["hour"] == 2 * 3600
+    assert summary["hours"][-1] == {"hour": 25 * 3600, "writes": 2, "errors": 1, "slow": 1, "max_ms": 1001}
+    monkeypatch.setattr(daemon, "WRITES", history)
+    path = tmp_path / "status.json"
+    monkeypatch.setattr(daemon, "STATUS_FILE", str(path))
+    daemon.Status().update(force=True)
+    assert json.loads(path.read_text())["snapshot_io"]["hours"] == summary["hours"]
+    names = iter([("missing/a", b"no"), ("b", b"yes")])
+    monkeypatch.setattr(daemon, "SNAPSHOTS", SimpleNamespace(get=lambda: next(names)))
+    monkeypatch.setattr(daemon, "RAW_DIR", str(tmp_path))
+    with pytest.raises(StopIteration):
+        daemon.write_snapshots()
+    last = history.sample(0)
+    assert last["pending_ms"] is None
+    assert last["hours"][-1]["errors"] == 1 and last["hours"][-1]["writes"] == 2
+
+
+def test_completed_archive_has_media_and_an_index():
+    from zorcam_media import complete_mp4
+    index = (9).to_bytes(4, "big") + b"moovx"
+    media = (9).to_bytes(4, "big") + b"mdaty"
+    for data in (index + media, media + index):
+        f = io.BytesIO(data)
+        assert complete_mp4(f) and f.tell() == 0
+    for data in (index, media, index + media[:-1], media + index[:-1], index + b"\0\0\0\1mdat"):
+        f = io.BytesIO(data)
+        assert not complete_mp4(f) and f.tell() == 0
+
+
+@pytest.mark.parametrize("fallback", ["none", "changed", "unsupported"])
+def test_snapshot_can_reuse_only_its_own_synced_trigger(tmp_path, monkeypatch, fallback):
+    from types import SimpleNamespace
+    raw, video = tmp_path / "raw", tmp_path / "video"
+    raw.mkdir()
+    video.mkdir()
+    monkeypatch.setattr(daemon, "RAW_DIR", str(raw))
+    monkeypatch.setattr(daemon, "VIDEO_DIR", str(video))
+    syncs = []
+    monkeypatch.setattr(daemon, "sync_and_drop", lambda fd: syncs.append(os.fstat(fd).st_ino))
+    trigger = b"trigger"
+    writer = daemon.PosterWriter(trigger, "event", None)
+    writer.start()
+    writer.join(2)
+    poster = video / "event.jpg"
+    if fallback == "changed":
+        poster.write_bytes(b"other")
+    elif fallback == "unsupported":
+        def unsupported(*args, **kwargs):
+            raise OSError("no hard links")
+        monkeypatch.setattr(os, "link", unsupported)
+    items = iter([("event_m", trigger, writer), ("next_m", b"next")])
+    monkeypatch.setattr(daemon, "SNAPSHOTS", SimpleNamespace(get=lambda: next(items)))
+    with pytest.raises(StopIteration):
+        daemon.write_snapshots()
+    snapshot = raw / "event_m.jpg"
+    assert snapshot.read_bytes() == trigger and (raw / "next_m.jpg").read_bytes() == b"next"
+    assert len(syncs) == (2 if fallback == "none" else 3)
+    assert os.path.samefile(snapshot, poster) == (fallback == "none")
+    def clip(start, end, path):
+        Path(path).write_bytes(b"mp4")
+        return 2, start
+
+    monkeypatch.setattr(daemon, "stream_clip", clip)
+    syncs.clear()
+    daemon.save_event(trigger, "event", (10.0, 20.0), poster_thread=writer)
+    expected = [(video / "event.mp4").stat().st_ino]
+    if fallback == "changed":
+        expected.append(poster.stat().st_ino)
+    assert syncs == expected
+    poster.unlink()
+    assert snapshot.read_bytes() == trigger

@@ -215,23 +215,35 @@ def test_subnet_hosts_only_home_networks_up_to_254():
             onvif.subnet_hosts(bad)
 
 
-def test_discover_asks_every_address_of_a_subnet():
-    """Multicast does not cross the router: in another subnet each address gets the probe itself."""
+def test_discover_asks_every_address_of_a_subnet(monkeypatch):
+    """Probe both hosts in the subnet, with a real UDP reply from one loopback address."""
     import socket
+    host = "127.0.0.1" if sys.platform == "darwin" else "127.0.0.2"  # macOS has no second loopback alias by default
     srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    srv.bind(("127.0.0.2", 0))
+    srv.bind((host, 0))
     port = srv.getsockname()[1]
+    targets = set()
+
+    class ProbeSocket(socket.socket):
+        def sendto(self, data, target):
+            assert b"NetworkVideoTransmitter" in data
+            targets.add(target)
+            if target == (host, port):
+                return super().sendto(data, target)
+            return len(data)  # keep multicast and probes to unassigned aliases off the network
 
     def answer():
-        data, addr = srv.recvfrom(65535)
-        assert b"NetworkVideoTransmitter" in data
-        srv.sendto(PROBE_MATCH.replace("http://192.168.1.50:8000", f"http://127.0.0.2:{port}").encode(), addr)
+        _, addr = srv.recvfrom(65535)
+        srv.sendto(PROBE_MATCH.replace("http://192.168.1.50:8000", f"http://{host}:{port}").encode(), addr)
+
+    monkeypatch.setattr(onvif.socket, "socket", ProbeSocket)
     threading.Thread(target=answer, daemon=True).start()
     try:
         found = onvif.discover(1.0, "127.0.0.0/30", port=port)
     finally:
         srv.close()
-    assert [d["host"] for d in found] == ["127.0.0.2"] and found[0]["name"] == "Hall cam"
+    assert targets == {(onvif.MULTICAST[0], port), ("127.0.0.1", port), ("127.0.0.2", port)}
+    assert [d["host"] for d in found] == [host] and found[0]["name"] == "Hall cam"
 
 
 def test_discover_does_not_block_on_sending(monkeypatch):

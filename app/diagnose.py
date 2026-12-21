@@ -10,9 +10,12 @@ Only reads: it changes nothing. The more logs there are, the more it finds: with
 on disk (the previous boots survive a freeze) and a monitor line is logged every 30 s.
 """
 import argparse
+import json
 import os
 import re
 import shutil
+import stat
+import time
 import subprocess
 import sys
 import tarfile
@@ -52,6 +55,10 @@ SERVICE_PATTERNS = {
     "camera": r"camera: (.+)|401 Unauthorized|Connection refused|timed out",
     "reconnect": r"reconnecting|no frames for",
     "slow_write": r"debug: slow write",
+    "slow_sample": r"slow snapshot write: ",
+    "gallery_probe": (r"gallery watchdog: (slow|failed|pressure|recovered)"
+                      r"(?: (?:lan|tunnel) slots=\d+/\d+ active=\d+ oldest_s=\d+ refused=\d+){1,2}"
+                      r" io_some_10s=(?:unknown|[\d.]+)$"),
     "clip_error": r"stream clip error",
     "stun": r"stun: external address",  # the gallery logs it only when the result changes: the last line is the state
 }
@@ -76,8 +83,74 @@ def run(cmd):
 
 
 # ---------------------------------------------------------------- sources
+INCIDENT = re.compile(
+    r"(\d{1,11}) ((?:slow|failed|recovered)"
+    r"(?: (?:lan|tunnel) slots=\d+/\d+ active=\d+ oldest_s=\d+ refused=\d+){1,2}"
+    r" io_some_10s=(?:unknown|[\d.]+) available_kb=(?:unknown|\d+) blocked=(?:unknown|\d+) threads=\d+)"
+)
+
+
+def history(directory="/dev/shm"):
+    """Read only typed metrics from tmpfs. Do not copy camera errors, identifiers or raw files."""
+    hours = {}
+    pending = []
+    incidents = []
+    now = time.time()
+    try:
+        entries = os.scandir(directory)
+    except OSError:
+        return []
+    with entries:
+        for entry in entries:
+            incident = re.fullmatch(r"zorcam_incident_[0-7]\.txt", entry.name)
+            if not incident and not re.fullmatch(r"zorcam_capture_.+\.json", entry.name):
+                continue
+            try:
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                fd = os.open(entry.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, "rb") as source:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_size > 65536:
+                        continue
+                    data = source.read(65536)
+                if incident:
+                    match = INCIDENT.fullmatch(data.decode("ascii").strip())
+                    if match:
+                        incidents.append((int(match[1]), match[2]))
+                    continue
+                io = json.loads(data).get("snapshot_io", {})
+                elapsed = io.get("pending_ms")
+                if type(elapsed) is int and elapsed >= 0 and abs(now - st.st_mtime) < 60:
+                    pending.append(elapsed)
+                for row in io.get("hours", [])[-24:]:
+                    if not all(type(row.get(k)) is int and 0 <= row[k] < 10**12
+                               for k in ("hour", "writes", "slow", "errors", "max_ms")):
+                        continue
+                    if not 0 <= now - row["hour"] < 86400:
+                        continue
+                    total = hours.setdefault(row["hour"], Counter())
+                    for key in ("writes", "slow", "errors"):
+                        total[key] += row[key]
+                    total["max_ms"] = max(total["max_ms"], row["max_ms"])
+            except (OSError, ValueError, TypeError, RecursionError, AttributeError):
+                continue
+
+    result = []
+    for hour, counts in sorted(hours.items())[-24:]:
+        stamp = time.strftime("%Y-%m-%d %H:%M %z", time.localtime(hour))
+        result.append(f"{stamp} snapshot writes={counts['writes']} slow={counts['slow']} "
+                      f"errors={counts['errors']} max_ms={counts['max_ms']}")
+    if pending:
+        result.append(f"Snapshot writers busy={len(pending)} longest_pending_ms={max(pending)}")
+    for ts, details in sorted(incidents):
+        result.append(f"{time.strftime('%Y-%m-%d %H:%M:%S %z', time.localtime(ts))} gallery {details}")
+    return result
+
+
 def live_sources(days):
     since = f"-{days} days"
+    recordings = os.path.join(STATE_DIR, "recordings")
     kernel = run(["journalctl", "_TRANSPORT=kernel", "--since", since, "-o", "short-iso", "--no-pager", "-q"])
     if not kernel.strip():
         kernel = run(["dmesg", "-T"])
@@ -92,7 +165,7 @@ def live_sources(days):
         "throttled": run(["vcgencmd", "get_throttled"]).strip(),
         "boots": len([b for b in boots.splitlines() if b.strip()]),
         "persistent": os.path.isdir("/var/log/journal"),
-        "disk": shutil.disk_usage(STATE_DIR if os.path.isdir(STATE_DIR) else "/"),
+        "disk": shutil.disk_usage(recordings if os.path.isdir(recordings) else "/"),
         "memory_events": {s: memory_events(CGROUP.format(s)) for s in SERVICES},
         "memory_stat": {"zorcam-nvr-gallery": memory_events(CGROUP_STAT.format("zorcam-nvr-gallery"))},
         "origin": f"this Pi, last {days} days",
@@ -218,29 +291,32 @@ def analyze(src):
     sd_errors = kern["sd_error"] + kern["fs_error"]
     hung = kern["hung_task"]
     stalls = [line for line in hung if re.search(r"jbd2|flush|kworker|mmc|daemon\.py|python", line)] or hung
-    slow = svc["slow_write"]
+    slow = svc["slow_write"] + svc["slow_sample"]
     if sd_errors:
         out.append((BAD, "SD card", f"{len(sd_errors)} card or file system errors", examples(sd_errors),
                     "The card is failing or was damaged by a power cut: back up /var/lib/zorcam-nvr/config, replace it with "
                     "a High Endurance card and reinstall."))
-    elif stalls and len(kern["card_detect"]) >= len(stalls) and not mon["dstate"] and len(slow) <= 3:
+    elif stalls and len(kern["card_detect"]) >= len(stalls) and not mon["dstate"] and len(slow) <= 3 and not svc["slow_sample"]:
         # only the card detection waited for its turn: the card was busy writing, it did not fail
         out.append((WARN, "SD card", f"busy with long writes: the card detection waited {len(stalls)} times "
                     "(no card errors, no stuck programs)", examples(stalls),
                     "Not a card fault: many cameras recording at once keep the card busy. If programs stall too "
                     "(slow writes, other hung tasks), check the power and the card."))
-    elif stalls or mon["dstate"] or (slow and len(slow) > 3):
+    elif stalls or mon["dstate"] or len(slow) > 3 or svc["slow_sample"]:
         parts = []
         if stalls:
             parts.append(f"{len(stalls)} hung task warnings")
         if mon["dstate"]:
             parts.append(f"processes waiting for the disk in {mon['dstate']} of {mon['lines']} monitor lines")
         if slow:
-            parts.append(f"{len(slow)} slow frame writes (over 1 s)")
-        out.append((BAD if stalls else WARN, "SD card", "the card stalls: " + "; ".join(parts),
+            count = "at least " if svc["slow_sample"] else ""
+            parts.append(f"{count}{len(slow)} slow frame write{'s' if len(slow) != 1 else ''} (over 1 s)")
+        if mon["io_max"] is not None:
+            parts.append(f"peak 10 s I/O pressure {mon['io_max']:.2f}%")
+        out.append((BAD if stalls else WARN, "SD card", "possible storage stalls: " + "; ".join(parts),
                     examples(stalls or slow),
-                    "Usually weak power or a worn card: fix the power first; if it persists, "
-                    "replace the card with a High Endurance one (or boot from a USB SSD)."))
+                    "Check write load, the recording mount, kernel stack traces and power. "
+                    "A delay alone does not establish media failure."))
     else:
         out.append((OK, "SD card", "no card errors or stalls found", [], ""))
 
@@ -303,6 +379,18 @@ def analyze(src):
     else:
         out.append((OK, "Services", "no restarts, watchdog timeouts or crashes found", [], ""))
 
+    if svc["gallery_probe"]:
+        lines = svc["gallery_probe"]
+        probes = [re.search(SERVICE_PATTERNS["gallery_probe"], line) for line in lines]
+        counts = Counter(m[1] for m in probes)
+        details = []
+        for line, match in zip(lines[-3:], probes[-3:], strict=True):
+            stamp = line_time(line)
+            details.append(f"    {stamp.isoformat() if stamp else '-'} {match[0]}")
+        out.append((WARN, "Gallery HTTP", ", ".join(f"{key} x{n}" for key, n in counts.items()), details,
+                    "Compare the login probe, per-port connections and I/O pressure with the systemd journal. "
+                    "Connection pressure alone does not trigger a restart."))
+
     # camera
     # the gallery's push lines ("... who can see the camera: -") are not camera errors
     cam = [line for line in svc["camera"] if "motion push" not in line
@@ -337,7 +425,7 @@ def analyze(src):
                     "The stream recorder of the camera was not running (camera or go2rtc unavailable at that "
                     "moment): see the camera connection problems above."))
     else:
-        out.append((OK, "Clips", "every clip was saved", [], ""))
+        out.append((OK, "Clips", "no stream clip errors found in available logs", [], ""))
 
     # disk space
     if src["disk"]:
@@ -361,13 +449,13 @@ def verdict(findings):
     bad = [area for status, area, *_ in findings if status == BAD]
     if not bad:
         return "No problems found in the logs." if not any(s == WARN for s, *_ in findings) else \
-            "No serious problems; see the warnings above."
+            "Warnings found. Check the affected time window and log coverage."
     order = ["Power", "SD card", "Memory"]
     first = sorted(bad, key=lambda a: order.index(a) if a in order else len(order))[0]
     return {
         "Power": "Most likely cause: the power supply (under-voltage). Fix it first: it also explains SD card "
                  "stalls and freezes.",
-        "SD card": "Most likely cause: the SD card. Replace it with a High Endurance card.",
+        "SD card": "Investigate storage and blocked tasks. Check the recording mount and back up important data.",
         "Memory": "Most likely cause: memory shortage.",
     }.get(first, f"Problems: {', '.join(bad)}.")
 
@@ -376,7 +464,13 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("archive", nargs="?", help="an archive made by debug.sh save (default: this Pi)")
     ap.add_argument("--days", type=int, default=7, help="how many days of logs to read on this Pi (default 7)")
+    ap.add_argument("--history", action="store_true", help="show only local write and watchdog history from RAM")
     args = ap.parse_args()
+    if args.history:
+        if args.archive:
+            ap.error("--history reads the local device only")
+        print("\n".join(history()) or "No local write or watchdog samples available.")
+        return
     src = archive_sources(args.archive) if args.archive else live_sources(args.days)
     color = sys.stdout.isatty()
     paint = {OK: "\033[32m", WARN: "\033[33m", BAD: "\033[31m", INFO: "\033[36m"}
@@ -389,6 +483,11 @@ def main():
             print(line)
         if advice:
             print(f"        -> {advice}")
+    if not args.archive:
+        samples = history()
+        if samples:
+            print("\nLocal snapshot and gallery history (RAM)")
+            print("\n".join(samples))
     print("\n" + verdict(findings))
 
 

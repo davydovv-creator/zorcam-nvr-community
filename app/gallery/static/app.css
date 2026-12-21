@@ -1,4 +1,4 @@
-/* Shared by all pages. The look is a strict "control panel", like the cloud app (see "Дизайн галереи" in CLAUDE.md): light
+/* Shared by all pages. The look is a strict "control panel", like the cloud app: light
    theme only, colors only as variables, corners 0-2 px, no shadows or gradients, monospace labels; ::placeholder is
    dim italic: an example in an empty field must not look like an entered value. Each page adds its own file
    (login.css, watch.css, settings.css, main.css) after this one. */

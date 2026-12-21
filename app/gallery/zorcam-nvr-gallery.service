@@ -9,7 +9,7 @@ Type=simple
 ExecStart=/usr/bin/python3 /opt/zorcam-nvr/gallery/app.py
 Restart=always
 RestartSec=2
-# app.py sends WATCHDOG=1 while it answers /healthz; if it hangs, systemd restarts it
+# app.py sends WATCHDOG=1 while both health and local login/setup probes succeed; if it hangs, systemd restarts it
 WatchdogSec=90
 NotifyAccess=main
 # its own system user without sudo or a login; the program in /opt/zorcam-nvr is read-only for it, it writes only

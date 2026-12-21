@@ -136,3 +136,53 @@ def test_gallery_memory_limit_on_file_cache_is_normal():
     logs["memory_stat"]["zorcam-nvr-gallery"]["anon"] = 150 * mb
     assert by_area(diagnose.analyze(logs))["Gallery memory"][0] == diagnose.WARN
     assert "Gallery memory" not in by_area(diagnose.analyze(HEALTHY))
+
+
+def test_gallery_pressure_and_temporary_login_stall_are_distinct_from_restarts():
+    services = [f"nvr app.py: gallery watchdog: {event} lan slots=1/96 active=1 oldest_s=10 refused=0 io_some_10s=41.05"
+                for event in ("pressure", "slow", "recovered")]
+    result = by_area(diagnose.analyze({**HEALTHY, "services": services}))
+    assert result["Gallery HTTP"] == (diagnose.WARN, "pressure x1, slow x1, recovered x1")
+    assert result["Services"][0] == diagnose.OK
+    assert "Gallery HTTP" not in by_area(diagnose.analyze(HEALTHY))
+
+
+def test_sampled_writes_are_a_lower_bound_not_a_failed_card():
+    source = {**HEALTHY, "services": ["nvr daemon.py: slow snapshot write: 2.3 s (rate limited)"]}
+    results = diagnose.analyze(source)
+    status, summary = by_area(results)["SD card"]
+    assert status == diagnose.WARN and "at least 1 slow frame write" in summary
+    assert "replace" not in diagnose.verdict(results).lower()
+    assert "replace" not in next(row[4] for row in results if row[1] == "SD card").lower()
+
+
+def test_gallery_diagnostics_show_both_ports_and_no_request_data():
+    line = ("2026-12-17T19:50:00+03:00 nvr python3[1]: [2026-12-17T19:50:00] gallery watchdog: slow "
+            "lan slots=3/96 active=2 oldest_s=15 refused=0 tunnel slots=96/96 active=91 oldest_s=42 refused=6 "
+            "io_some_10s=30.12")
+    services = [line, "junk " + line + " debug: /s/private"]
+    row, = [r for r in diagnose.analyze({**HEALTHY, "services": services}) if r[1] == "Gallery HTTP"]
+    assert row[2] == "slow x1"
+    assert row[3][0].endswith("tunnel slots=96/96 active=91 oldest_s=42 refused=6 io_some_10s=30.12")
+    assert "/s/private" not in str(row)
+
+
+def test_history_reads_only_bounded_numeric_metrics(tmp_path):
+    import json
+    import time
+    import gallery_watch
+    from unittest.mock import patch
+
+    now = int(time.time())
+    bucket = {"hour": now // 3600 * 3600, "writes": 4, "errors": 1, "slow": 2, "max_ms": 3200}
+    status = {"camera": "secret", "last_error_msg": "secret", "snapshot_io": {"pending_ms": 1500, "hours": [bucket]}}
+    (tmp_path / "zorcam_capture_cam1.json").write_text(json.dumps(status))
+    (tmp_path / "zorcam_capture_cam2.json").write_text("{")
+    (tmp_path / "zorcam_capture_cam3.json").symlink_to(tmp_path / "zorcam_capture_cam1.json")
+    (tmp_path / "zorcam_incident_7.txt").write_text("secret")
+    with patch.object(gallery_watch, "INCIDENT_DIR", str(tmp_path)):
+        gallery_watch.Watchdog([gallery_watch.Activity("lan", 96)], lambda: False, None, lambda _: None).tick()
+    result = "\n".join(diagnose.history(tmp_path))
+    assert "secret" not in result and "failed lan slots=" in result
+    assert "writes=4 slow=2 errors=1 max_ms=3200" in result and "pending_ms=1500" in result
+    assert diagnose.history(tmp_path / "missing") == []

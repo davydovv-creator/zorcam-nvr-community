@@ -275,6 +275,7 @@ def test_the_folder_is_next_to_the_program_and_can_be_moved_by_the_variable(tmp_
 
 def test_serial_number_of_the_device(server, cookies, tmp_path, monkeypatch):  # noqa: F811
     assert zorcam_config.DEVICE_FILE == app.os.path.join(zorcam_config.CONFIG_DIR, "device.json")  # next to users.json
+    monkeypatch.setattr(app, "device_info", lambda: ("Test device", 1024))
     f = tmp_path / "device.json"
     monkeypatch.setattr(zorcam_config, "DEVICE_FILE", str(f))
     assert zorcam_config.device_serial() == ""  # no file
