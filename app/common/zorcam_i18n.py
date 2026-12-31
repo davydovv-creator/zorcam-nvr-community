@@ -229,6 +229,7 @@ STRINGS = {
     "tl.pause": {"en": "Pause", "ru": "Пауза"},
     "tl.position": {"en": "Position", "ru": "Положение"},
     "tl.marks": {"en": "Motion marks", "ru": "Отметки движения"},
+    "tl.auto": {"en": "Auto", "ru": "Авто"},
     "tl.speed": {"en": "Speed", "ru": "Скорость"},
     "tl.realtime": {"en": "× real time", "ru": "× реального времени"},  # после числа: «75× real time»
     "tl.loading": {"en": "Loading…", "ru": "Загрузка…"},

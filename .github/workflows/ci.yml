@@ -27,5 +27,7 @@ jobs:
         run: shellcheck app/*.sh
       - name: Compile
         run: python -m py_compile app/capture/*.py app/gallery/*.py app/common/*.py
+      - name: Check timelapse playback
+        run: node --test tests/timelapse.test.js
       - name: Tests
         run: pytest -q

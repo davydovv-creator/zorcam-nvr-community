@@ -595,6 +595,8 @@ def test_timelapse_player_on_the_page(server, tunnel):  # noqa: F811
             js = assets(server, body)
             assert 'class="tl" data-cam="front" data-api="/timelapse/front"' in panel and "tl-hint" not in panel
             assert "data-period" not in panel
+            assert f'aria-pressed="true" data-speed="auto">{t(lang, "tl.auto")}<' in panel
+            assert panel.index('class="tl-stage"') < panel.index('class="seg tl-speed"') < panel.index('class="tl-range"')
             assert re.findall(r'data-speed="([\d.]+)">×([\d.]+)<', panel) == [
                 (n, n) for n in ("0.25", "0.5", "1", "2", "4")]
             assert 'class="tl-cal"' in panel and 'class="grid"' not in panel and 'class="pager"' not in panel

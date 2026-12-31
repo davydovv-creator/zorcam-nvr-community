@@ -3304,7 +3304,8 @@ def test_timelapse_tab_is_the_player_only(server, cookies):
         assert re.findall(r'data-go="(\w+)">([^<]+)<', panel) == [("all", "Timelapse"), ("videos", "Video")]
         assert re.findall(r'data-speed="([\d.]+)">([^<]+)<', panel) == [
             (n, "×" + n) for n in ("0.25", "0.5", "1", "2", "4")]  # real-time labels come from the frames, in JS
-        assert 'class="pill active" data-speed="1"' in panel
+        assert 'class="pill active" aria-pressed="true" data-speed="auto">Auto<' in panel
+        assert panel.index('class="tl-stage"') < panel.index('class="seg tl-speed"') < panel.index('class="tl-range"')
     ru = request(server, "GET", "/?tab=all&cam=front", cookie=cookies["admin"] + "; zorcam_lang=ru")[2]
     assert t("ru", "tab.records") in ru and "[[" not in ru
     assert request(server, "GET", f"/view/front/{FRAME}", cookie=cookies["admin"])[0] == 404  # no page of one snapshot
@@ -3314,9 +3315,8 @@ def test_timelapse_speeds_slow_down_without_skipping(server, cookies):
     """x0.25 and x0.5 show every frame at 15 * speed fps; x1, x2, x4 are 15 fps and skip 0, 1, 3 frames; the value is a float."""
     body = request(server, "GET", "/?tab=all&cam=front", cookie=cookies["bob"])[2]
     js = assets(server, body)
-    assert "parseFloat(b.getAttribute('data-speed'))" in js and "parseInt(b.getAttribute('data-speed')" not in js
-    assert "function stepOf() { return speed < 1 ? 1 : speed; }" in js
-    assert "1000 / (FPS * Math.min(speed, 1)) - 3" in js
+    assert "speed = auto ? 1 : parseFloat(value)" in js
+    assert "1000 / (FPS * Math.min(speed, 1))" in js
 
 
 def test_records_tab_switches_video_and_timelapse(server, cookies):
@@ -3336,7 +3336,7 @@ def test_records_tab_switches_video_and_timelapse(server, cookies):
 
 def test_timelapse_speeds_are_real_time_multipliers(server, cookies):
     """The buttons keep the factors 0.25 ... 4 (data-speed) and get real-time labels in JS: the median gap between the
-    frames * 15 fps * factor; the default (every snapshot) is chosen again on every load of a period or a day."""
+    frames * 15 fps * factor; Auto is chosen again on every load of a period or a day."""
     for headers, lang in (({}, "en"), (RU, "ru")):
         body = request(server, "GET", "/?tab=all&cam=front", cookie=cookies["bob"], headers=headers)[2]
         assert json.dumps(t(lang, "tl.realtime"), ensure_ascii=False) in body and "[[" not in body, lang
@@ -3345,11 +3345,10 @@ def test_timelapse_speeds_are_real_time_multipliers(server, cookies):
     js = assets(server, body)
     for piece in ("function snapshotInterval()", "var every = snapshotInterval() * FPS;",
                   "Math.max(1, Math.round(every * f))", "x >= 1000 ? String(Math.round(x / 100) / 10) + 'k'",
-                  "b.title = n + ", "function resetSpeed()", "resetSpeed(); labelSpeeds();",
+                  "b.title = n + ", "selectSpeed('auto'); labelSpeeds();",
                   "range.max = Math.round(total); range.disabled = false;\n        labelSpeeds();",
-                  "o.getAttribute('data-speed') === '1'"):
+                  "b.getAttribute('data-speed') === 'auto'"):
         assert piece in js, piece
-    assert "function stepOf() { return speed < 1 ? 1 : speed; }" in js  # playback itself is unchanged
 
 
 def test_timelapse_strip_shows_gaps(server, cookies):

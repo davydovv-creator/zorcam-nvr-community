@@ -55,7 +55,15 @@
 .camarr.next { right:0; }
 .livecols .reload { flex:none; width:36px; min-height:36px; padding:0; color:var(--text); background:none; border-bottom:0; margin:0; }
 .recseg { margin:0 0 16px; }
-.tl-speed { gap:16px; align-items:center; }
+.tl-speed { gap:8px; align-items:center; justify-content:space-between; }
+.tl-speed .pill { min-height:44px; flex:1 0 auto; gap:4px; letter-spacing:0; }
+.tl-rate { min-width:4ch; text-align:right; font-variant-numeric:tabular-nums; }
+.tl-rate:empty { display:none; }
+@media (max-width: 420px) {
+  .tl-speed { gap:2px; }
+  .tl-speed .tl-speed-icon { display:none; }
+  .tl-speed .pill { font-size:clamp(11px,3.2vw,12px); }
+}
 .tl-speed-icon { display:flex; color:var(--muted); margin-right:-4px; }
 .pager { display:flex; align-items:center; justify-content:space-between; gap:8px; margin:16px 0 4px; }
 .pager .pill { flex:none; padding:0 4px; border-bottom:0; margin:0; color:var(--text); }
@@ -202,7 +210,7 @@ body.embed .empty { color:rgba(255,255,255,0.7); padding:24px 16px; }
   pointer-events:none;
 }
 .tl-msg:empty { display:none; }
-.tl-controls { display:grid; grid-template-columns:44px minmax(0,1fr); align-items:center; margin-top:6px; }
+.tl-controls { display:grid; grid-template-columns:44px minmax(0,1fr); align-items:center; }
 .tl-controls > * { grid-column:2; }
 .tl-play {
   grid-column:1; grid-row:1; width:44px; height:44px; padding:0; border:none; background:none; color:var(--text);
@@ -211,24 +219,27 @@ body.embed .empty { color:rgba(255,255,255,0.7); padding:24px 16px; }
 .tl-play .i-pause, .tl.playing .tl-play .i-play { display:none; }
 .tl.playing .tl-play .i-pause { display:block; }
 .tl-range {
-  -webkit-appearance:none; appearance:none; display:block; width:100%; height:28px; margin:0; background:transparent; cursor:pointer;
+  -webkit-appearance:none; appearance:none; display:block; width:100%; height:44px; margin:0; padding:0;
+  border:0; background:transparent; cursor:pointer;
 }
 .tl-range::-webkit-slider-runnable-track {
   height:2px; border-radius:0;
-  background:linear-gradient(to right, var(--text) var(--p,0%), var(--btn) var(--p,0%));
+  background:linear-gradient(to right, var(--text) var(--p,0%), var(--btn) var(--p,0%)) center / calc(100% - 14px) 2px no-repeat;
 }
-.tl-range::-moz-range-track { height:2px; border-radius:0; background:var(--btn); }
+.tl-range::-moz-range-track { height:2px; width:calc(100% - 14px); border-radius:0; background:var(--btn); }
 .tl-range::-moz-range-progress { height:2px; border-radius:0; background:var(--text); }
+/* Keep the native slider for touch and keyboard. Draw the pointer on the exact
+   same axis as motion, including fractional positions around recording gaps. */
 .tl-range::-webkit-slider-thumb {
-  -webkit-appearance:none; appearance:none; width:14px; height:14px; margin-top:-6px; border-radius:0; background:var(--panel);
-  border:2px solid var(--text);
+  -webkit-appearance:none; appearance:none; width:14px; height:44px; margin-top:-21px; background:transparent; border:0;
 }
-.tl-range::-moz-range-thumb {
-  width:14px; height:14px; border:2px solid var(--text); border-radius:0; background:var(--panel);
-}
-/* motion marks under the slider: the strip is inset by half a thumb (7 px, as the centre of the thumb at the ends), so a mark is under the thumb at its frame;
-   below them the day and hour marks (lines and short labels), put by the same frame index */
+.tl-range::-moz-range-thumb { width:14px; height:44px; border:0; background:transparent; }
 .tl-strip { position:relative; height:40px; margin:0 7px 8px; cursor:pointer; }
+.tl-range:enabled + .tl-strip::after {
+  content:""; position:absolute; pointer-events:none; left:var(--p,0%); transform:translateX(-50%);
+  top:-29px; width:14px; height:34px; background:var(--text);
+  clip-path:polygon(0 0, 100% 0, 100% 41%, 58% 41%, 58% 76%, 94% 76%, 50% 100%, 6% 76%, 42% 76%, 42% 41%, 0 41%);
+}
 .tl-strip::before { content:""; position:absolute; left:0; right:0; top:7px; height:6px; border-radius:0; background:var(--fill); }
 /* a gap: no snapshots then (the camera was off) — a plain bar of its own colour, darker than the fill */
 .tl-strip .g { position:absolute; top:7px; height:6px; background:#a8a8a3; border-radius:0; }
@@ -375,9 +386,9 @@ body.modal-open { overflow:hidden; }
   .live-grid .live-note:empty { display:none; }
   .live-sound, .live-share { cursor:pointer; }
 
-  /* timelapse: the speed in one row above the picture, the player up to 960 px, centered, and low enough for the controls to fit on a short screen */
+  /* Leave room for the controls on a short screen. */
   .tl { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; max-width:min(960px, calc((100vh - 350px) * 16 / 9)); min-width:480px; margin:0 auto; }
-  .tl-speed { grid-row:1; grid-column:1 / -1; justify-self:end; margin:0 0 12px; }
+  .tl-speed { grid-column:1 / -1; justify-self:center; gap:24px; }
   .tl-stage, .tl-note, .tl-controls, .tl-keys { grid-column:1 / -1; }
   .tl-top { top:10px; right:12px; }
   .tl-bottom { bottom:10px; left:12px; }
@@ -390,9 +401,6 @@ body.modal-open { overflow:hidden; }
   .tl-calnav.prev { left:0; }
   .tl-calnav.next { right:0; }
   .tl-keys { display:block; margin:4px 0 0; text-align:center; font:12px var(--mono); color:var(--muted); }
-  .tl-range:focus-visible { outline:none; }
-  .tl-range:focus-visible::-webkit-slider-thumb { outline:2px solid var(--text); outline-offset:2px; }
-  .tl-range:focus-visible::-moz-range-thumb { outline:2px solid var(--text); outline-offset:2px; }
 }
 @media (min-width: 1024px) and (hover: hover) {
   .pill:not(.active):hover { color:var(--text); }

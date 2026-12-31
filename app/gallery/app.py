@@ -61,7 +61,7 @@ except ImportError as e:
 
 DEBUG = os.environ.get("ZORCAM_DEBUG") == "1"  # app/debug.sh on
 CHILD_ENV = {k: v for k, v in os.environ.items() if k != "NOTIFY_SOCKET"}  # иначе systemctl шлёт свой статус в наш сокет
-VERSION = "0.5.5"  # номер релиза; меняется вместе с CHANGELOG.md и тегом X.Y.Z
+VERSION = "0.5.6"  # номер релиза; меняется вместе с CHANGELOG.md и тегом X.Y.Z
 
 
 def installed_build():
@@ -1175,7 +1175,9 @@ def valid_at(at):
 def timelapse_html(cam, lang, at=None):
     """Вкладка Timelapse: плеер таймлапса (его оживляет static/timelapse.js); at — момент (YYYYMMDD_HHMMSS), на котором
     он встаёт (открыт из push о движении)."""
-    speeds = cat(h("button", f"×{n}", type="button", class_="pill active" if n == 1 else "pill", data_speed=n)
+    auto = h("button", t(lang, "tl.auto"), h("span", class_="tl-rate"), type="button",
+             class_="pill active", aria_pressed="true", data_speed="auto")
+    speeds = cat(h("button", f"×{n}", type="button", class_="pill", aria_pressed="false", data_speed=n)
                  for n in (0.25, 0.5, 1, 2, 4))
     stage = h("div", h("canvas", class_="tl-canvas", width=320, height=180),
               h("div", h("span", t(lang, "watch.motion"), class_="tl-motion"), class_="tl-top"),
@@ -1192,7 +1194,7 @@ def timelapse_html(cam, lang, at=None):
                  h("div", class_="tl-days", role="group", aria_label=t(lang, "tl.days")),
                  h("button", trusted(CHEVRON_RIGHT), type="button", class_="tl-calnav next", aria_label=t(lang, "tl.days_later")),
                  class_="tl-cal", hidden=True)
-    speeds = cat(h("span", trusted(SPEED_ICON), class_="tl-speed-icon", title=t(lang, "tl.speed"), aria_hidden="true"), speeds)
+    speeds = cat(h("span", trusted(SPEED_ICON), class_="tl-speed-icon", title=t(lang, "tl.speed"), aria_hidden="true"), auto, speeds)
     # окно ролика над плеером (static/timelapse.js кладёт в .tl-modal-body плеер со страницы /watch)
     head = h("div", h("span", class_="tl-modal-time"),
              h("button", trusted(CLOSE_ICON), type="button", class_="tl-modal-x", aria_label=t(lang, "tl.clip_close")),
@@ -1207,9 +1209,9 @@ def timelapse_html(cam, lang, at=None):
             h("a", t(lang, "tl.clip_download"), href="#", class_="tl-modal-dl", download=True),
             class_="tl-modal-box", role="dialog", aria_modal="true")
     modal = h("div", box, class_="tl-modal", hidden=True)
-    return h("div", stage, h("p", class_="tl-note", role="status"), controls,
+    return h("div", stage, h("p", class_="tl-note", role="status"),
              h("div", speeds, class_="seg tl-speed", role="group", aria_label=t(lang, "tl.speed")),
-             calendar, modal,
+             controls, calendar, modal,
              h("p", t(lang, "tl.keys"), class_="tl-keys"),
              class_="tl", data_cam=cam["id"], data_api=f"/timelapse/{cam['id']}", data_at=at)
 

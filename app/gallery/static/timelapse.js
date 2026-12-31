@@ -1,5 +1,4 @@
-// ---- timelapse (Timelapse tab): the frames of a period at 15 fps, x1/x2/x4 skip frames, x0.25/x0.5 slow every frame down
-// (the labels on the buttons are real-time multipliers, data-speed keeps the factor)
+// Timelapse: Auto uses the snapshot timeline and motion marks. Manual factors are relative to 15 fps.
 // the player of the Timelapse tab: null when the page has none (embedded Live)
 var timelapse = (function() {
   var root = document.querySelector('.tl[data-cam]');
@@ -8,10 +7,12 @@ var timelapse = (function() {
   var canvas = root.querySelector('.tl-canvas'), ctx = canvas.getContext('2d');
   var timeEl = root.querySelector('.tl-time'), msg = root.querySelector('.tl-msg');
   var playBtn = root.querySelector('.tl-play'), range = root.querySelector('.tl-range');
-  var strip = root.querySelector('.tl-strip');
+  var strip = root.querySelector('.tl-strip'), rate = root.querySelector('.tl-rate');
+  var FAST = 300, SLOW = 40, auto = true;
   var FPS = 15, AHEAD = 24, PARALLEL = 5;  // frames kept ahead of the current one, requests at a time
   var frames = [], times = null, base = '', zone = '', cache = {}, loading = 0;  // frames: the file names
   var cur = -1, goal = 0, speed = 1, playing = false, active = false, dragging = false, started = false;
+  var pendingStep = false;  // only playback steps can be replanned, never an explicit seek
   var last = 0, stalled = 0, raf = 0, token = 0, period = 'today', motions = [], marks = [], markBox = null, relayout = 0;
   // pos: where frame j stands on the strip and the slider, in frames from the first one; a pause in the recording
   // (the camera was off) takes its real length there, so the strip shows it as a gap. total: the end of the strip
@@ -239,12 +240,34 @@ var timelapse = (function() {
       e.img.src = '';
     }
   }
-  // x1, x2, x4 skip frames (the step), x0.25 and x0.5 show every frame, only slower: FPS * speed
-  function stepOf() { return speed < 1 ? 1 : speed; }
-  // what is wanted now: the goal and AHEAD frames after it (fewer when slow); everything else is let go (memory on the phone)
+  // Use the same path for prefetch and playback. In Auto a fast stride must stop at
+  // the first motion snapshot, even when it is the only one in a long quiet stretch.
+  function stride() {
+    return auto && ival ? Math.ceil(FAST / (FPS * ival)) : Math.max(1, speed);
+  }
+  function nextFrame(j) {
+    var end = Math.min(frames.length - 1, j + stride());
+    if (auto && isMotion(frames[j])) return Math.min(j + 1, end);
+    for (var i = j + 1; i <= end; i++) {
+      if (pos[i] - pos[i - 1] > 1) return Math.max(j + 1, i - 1);
+      if (auto && isMotion(frames[i])) return i;
+    }
+    return end;
+  }
+  function delayMs() {
+    if (!auto || !ival) return 1000 / (FPS * Math.min(speed, 1));
+    if (gapTo >= 0) return 1000 * ival * Math.min(stride(), pAt(gapTo) - gp) / FAST;
+    var moving = isMotion(frames[cur]), next = nextFrame(cur);
+    // Hold each marked frame for its own interval, never for a following outage.
+    var distance = next === cur || pos[next] - pos[cur] > 1 ? 1 : next - cur;
+    return 1000 * ival * distance / (moving ? SLOW : FAST);
+  }
   function wanted() {
     var list = [], ahead = speed < 1 ? AHEAD / 2 : AHEAD;
-    for (var i = goal, k = 0; i < frames.length && k <= ahead; i += stepOf(), k++) list.push(i);
+    for (var i = goal; i < frames.length && list.length <= ahead; i = nextFrame(i)) {
+      list.push(i);
+      if (i === frames.length - 1) break;
+    }
     return list;
   }
   function pump() {
@@ -275,25 +298,35 @@ var timelapse = (function() {
     e.img.src = base + frames[j];
   }
 
+  function showRate(moving) {
+    var text = auto && ival ? '×' + (moving ? SLOW : FAST) : '';
+    if (rate.textContent !== text) rate.textContent = text;
+  }
   function setPosition(j) {
+    showRate(isMotion(frames[j]));
     timeEl.textContent = stamp(times[j]) + (zone ? ' ' + zone : '');  // the Pi's time zone: MSK or UTC+03:00
     root.classList.toggle('motion', isMotion(frames[j]));
     if (!dragging) range.value = Math.round(pos[j]);
-    range.style.setProperty('--p', frac(j) * 100 + '%');
+    root.style.setProperty('--p', frac(j) * 100 + '%');
   }
   // draws the goal frame if it has arrived; a frame that failed is passed over
   function present() {
     if (gapTo >= 0) return false;  // the grey screen of a gap stays until the player leaves it
     var e = cache[goal];
     while (e && e.state === 'bad') {
-      if (goal >= frames.length - 1) { cur = goal; pause(); return false; }  // the last frame is gone: the end
-      goal = Math.min(frames.length - 1, goal + stepOf());
+      if (pAt(goal + 1) - pos[goal] > 1) {
+        showGap(goal + 1, pos[goal]);
+        return true;
+      }
+      if (goal >= frames.length - 1) { pendingStep = false; cur = goal; pause(); return false; }  // the last frame is gone: the end
+      goal = nextFrame(goal);
       e = cache[goal];
       pump();
     }
     if (!e || e.state !== 'ready') return false;
     if (canvas.width !== e.img.naturalWidth) { canvas.width = e.img.naturalWidth; canvas.height = e.img.naturalHeight; }
     ctx.drawImage(e.img, 0, 0, canvas.width, canvas.height);
+    pendingStep = false;
     cur = goal;
     setPosition(cur);
     say('');
@@ -304,18 +337,20 @@ var timelapse = (function() {
 
   // the gap before frame k at the place p: a grey screen with the notice, the time goes on; the frames after it load meanwhile
   function showGap(k, p) {
+    pendingStep = false;
     gapTo = k; gp = p; goal = Math.min(k, frames.length - 1); cur = k - 1; stalled = 0;
     ctx.fillStyle = '#6e6e6a';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     timeEl.textContent = stamp(Math.min(tAt(k), tAt(k - 1) + (p - pAt(k - 1)) * ival)) + (zone ? ' ' + zone : '');
     root.classList.remove('motion');
+    showRate(false);
     if (!dragging) range.value = Math.round(p);
-    range.style.setProperty('--p', p / total * 100 + '%');
+    root.style.setProperty('--p', p / total * 100 + '%');
     say(T['tl.no_frames']);
     pump();
   }
   function stepGap(ts) {
-    var p = gp + stepOf();
+    var p = gp + stride();
     if (p < pAt(gapTo)) { showGap(gapTo, p); last = ts; return; }
     if (gapTo >= frames.length) { showGap(gapTo, total); pause(); return; }  // the tail is walked: grey at the end, stopped
     goal = gapTo; gapTo = -1; gp = -1;  // the gap is over: on to the frame after it
@@ -324,7 +359,7 @@ var timelapse = (function() {
   }
   function tick(ts) {
     raf = playing && active ? requestAnimationFrame(tick) : 0;
-    if (ts - last < 1000 / (FPS * Math.min(speed, 1)) - 3) return;
+    if ((gapTo >= 0 || cur === goal) && ts - last < delayMs() - 0.5) return;
     if (gapTo >= 0) { stepGap(ts); return; }
     if (cur === goal) {
       if (cur >= frames.length - 1) {
@@ -332,10 +367,9 @@ var timelapse = (function() {
         gapTo = frames.length; gp = pos[cur]; stepGap(ts);  // the camera was off after the last frame
         return;
       }
-      var nx = Math.min(frames.length - 1, cur + stepOf());
-      for (var i = cur; i < nx; i++) if (pos[i + 1] - pos[i] > 1) { nx = i; break; }  // never skip over the start of a gap
-      if (nx === cur) { gapTo = cur + 1; gp = pos[cur]; stepGap(ts); return; }
-      goal = nx;
+      if (pos[cur + 1] - pos[cur] > 1) { gapTo = cur + 1; gp = pos[cur]; stepGap(ts); return; }
+      pendingStep = true;
+      goal = nextFrame(cur);
       pump();
     }
     if (present()) { last = ts; return; }
@@ -347,6 +381,7 @@ var timelapse = (function() {
     hideLink();
     // from the true end (the tail walked, or the last frame with no tail) the play starts again; mid-tail it goes on
     if (gapTo >= frames.length ? gp >= total : !tail && cur >= frames.length - 1) seek(0);
+    last = performance.now();
     playing = true;
     root.classList.add('playing');
     playBtn.setAttribute('aria-label', T['tl.pause']);
@@ -360,15 +395,16 @@ var timelapse = (function() {
   }
   function seek(j) {
     if (!frames.length) return;
+    pendingStep = false;
     gapTo = -1; gp = -1;
     goal = Math.max(0, Math.min(frames.length - 1, j));
     setPosition(goal);
-    last = 0;
+    last = performance.now();
     pump();
     if (!playing) present();
   }
 
-  // The speed buttons are real-time multipliers: the default (every snapshot, factor 1) runs FPS * the snapshot interval
+  // The manual buttons are real-time multipliers: every snapshot (factor 1) runs FPS * the snapshot interval
   // times faster than life, the others are 0.25 ... 4 of it. The interval is the median gap between neighbouring frames
   // (the camera's setting, undisturbed by pauses in the recording); under 2 frames it is unknown: plain factors.
   function snapshotInterval() {
@@ -385,6 +421,7 @@ var timelapse = (function() {
   function labelSpeeds() {
     var every = snapshotInterval() * FPS;
     root.querySelectorAll('[data-speed]').forEach(function(b) {
+      if (b.getAttribute('data-speed') === 'auto') return;
       var f = parseFloat(b.getAttribute('data-speed'));
       if (!every) { b.textContent = '×' + f; b.removeAttribute('title'); b.removeAttribute('aria-label'); return; }
       var n = compact(Math.max(1, Math.round(every * f)));
@@ -393,11 +430,16 @@ var timelapse = (function() {
       b.setAttribute('aria-label', n + T['tl.realtime']);
     });
   }
-  function resetSpeed() {  // the default (every snapshot) on every load of a period or a day
-    speed = 1;
-    root.querySelectorAll('[data-speed]').forEach(function(o) {
-      o.classList.toggle('active', o.getAttribute('data-speed') === '1');
+  function selectSpeed(value) {
+    auto = value === 'auto';
+    speed = auto ? 1 : parseFloat(value);
+    root.querySelectorAll('[data-speed]').forEach(function(b) {
+      var selected = b.getAttribute('data-speed') === value;
+      b.classList.toggle('active', selected);
+      b.setAttribute('aria-pressed', String(selected));
     });
+    showRate(root.classList.contains('motion'));
+    last = performance.now();
   }
 
   // A pause longer than this many intervals between snapshots (and than a minute) is a gap on the strip: the camera
@@ -417,8 +459,9 @@ var timelapse = (function() {
     function span(cls, a, b) {
       var m = document.createElement('span');
       m.className = cls;
-      m.style.left = a / total * 100 + '%';
-      m.style.width = (b - a) / total * 100 + '%';
+      m.style.left = (total ? a / total * 100 : 0) + '%';
+      var width = (total ? (b - a) / total * 100 : 0) + '%';
+      m.style.width = cls === 'm' ? 'calc(' + width + ' + 3px)' : width;
       strip.appendChild(m);
     }
     var limit = every ? Math.max(GAP_INTERVALS * every, GAP_MIN) : 0;
@@ -447,10 +490,10 @@ var timelapse = (function() {
       }
     }
     function flush() { if (run) span('m', pos[run[0]], pos[run[1]]); run = null; }
-    if (total) for (i = 0; i < n; i++) {
+    for (i = 0; i < n; i++) {
       if (!isMotion(frames[i])) { flush(); continue; }
       motions.push(i);
-      if (run && run[1] === i - 1) run[1] = i; else { flush(); run = [i, i]; }
+      if (run && run[1] === i - 1 && pos[i] - pos[i - 1] <= 1) run[1] = i; else { flush(); run = [i, i]; }
     }
     flush();
     layoutMarks();
@@ -646,7 +689,10 @@ var timelapse = (function() {
     Object.keys(cache).forEach(dropFrame);
     hideLink(); videos = [];
     frames = []; times = null; pos = null; total = 0; lead = tail = false; marks = []; markBox = null; cur = -1; goal = 0; stalled = 0; gapTo = -1; gp = -1;
-    resetSpeed(); labelSpeeds();
+    pendingStep = false;
+    ival = 0;
+    root.style.setProperty('--p', '0%');
+    selectSpeed('auto'); labelSpeeds();
     range.max = 0; range.value = 0; range.disabled = true;
     strip.innerHTML = ''; timeEl.textContent = '';
     root.classList.remove('motion');
@@ -681,8 +727,8 @@ var timelapse = (function() {
 
   root.querySelectorAll('[data-speed]').forEach(function(b) {
     b.addEventListener('click', function() {
-      speed = parseFloat(b.getAttribute('data-speed'));
-      root.querySelectorAll('[data-speed]').forEach(function(o) { o.classList.toggle('active', o === b); });
+      selectSpeed(b.getAttribute('data-speed'));
+      if (pendingStep) goal = nextFrame(cur);
       pump();
     });
   });
