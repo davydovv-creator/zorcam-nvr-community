@@ -29,8 +29,10 @@ def raw_public(key):
     return b64e(key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
 
 
-def identity(device_id, user, exp_in=60, key=CLOUD_KEY):
-    payload = b64e(json.dumps({"aud": device_id, "user": user, "acct": "a", "iat": 0,
+def identity(device_id, user, exp_in=60, key=CLOUD_KEY, *, raw=False):
+    if user != "admin" and not raw:
+        user = zorcam_users.user_id(user) or user
+    payload = b64e(json.dumps({"aud": device_id, "user": user, "acct": "a", "sid": "c" * 64, "iat": 0,
                                "exp": time.time() + exp_in}).encode())
     return f"v1.{payload}.{b64e(key.sign(f'v1.{payload}'.encode()))}"
 
@@ -134,7 +136,8 @@ def test_pairing_tunnel_and_unlink(fake_cloud, monkeypatch):
 def pair_locally():
     with zorcam_cloud.locked():
         zorcam_cloud.save({"server": "https://cloud.zorcam.test", "device_id": "dev1234567", "paired": True,
-                          "cloud_key": raw_public(CLOUD_KEY), "private_key": b64e(b"\0" * 32), "url": "https://x"})
+                          "cloud_key": raw_public(CLOUD_KEY), "private_key": b64e(b"\0" * 32), "url": "https://x",
+                          "local_user_version": 2, "access_generation": zorcam_users.generation()})
 
 
 def test_gallery_sign_in_through_the_cloud(server, tunnel):  # noqa: F811
@@ -167,9 +170,8 @@ def test_admin_through_the_cloud_is_asked_to_change_the_installer_password(serve
     """The mark of the installer's password leads admin to "Change the password" after signing in through the cloud
     too (the main page decides, not the sign-in form); another user of the cloud is not asked."""
     pair_locally()
-    users = zorcam_users.load()
-    users["admin"]["initial"] = True
-    zorcam_users.save(users)
+    with zorcam_users.database(write=True) as db:
+        db.execute("UPDATE users SET initial=1 WHERE name='admin'")
     try:
         status, headers, _ = request(tunnel, "GET", "/", headers={"X-Zorcam-Identity": identity("dev1234567", "admin")})
         assert status == 303 and headers["Location"] == "/setup/password"
@@ -242,7 +244,8 @@ def test_cloud_sign_in_does_not_make_a_session_per_request(server, tunnel):  # n
         for _ in range(3):
             assert request(tunnel, "GET", "/cloud/v1/cameras",
                            headers={"X-Zorcam-Identity": identity("dev1234567", "bob")})[0] == 200
-            counts.append(len(app.SESSIONS))
+            with app.zorcam_users.database() as db:
+                counts.append(db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0])
         assert counts[0] == counts[1] == counts[2]
         # the tunnel cannot reach the detector's endpoint, not even with its secret
         assert request(tunnel, "POST", "/internal/motion", "{}", headers={
@@ -310,8 +313,7 @@ def test_cloud_camera_list_follows_the_user(server, cookies):  # noqa: F811
 
 
 def test_installed_folders_import(tmp_path):
-    """Each /opt/zorcam-nvr/<service> folder gets only what install.sh copies there: every program must start from it
-    (zorcam-nvr-cloud once failed: zorcam_config needs zorcam_i18n, which was not copied)."""
+    """[SPEC-005 AC-1] Import each service with only the files copied by install.sh."""
     import shutil
     import subprocess
     import sys
@@ -455,7 +457,7 @@ def frames_dir(tmp_path, monkeypatch):
 
     import app
     monkeypatch.setattr(app, "BASE_DIR", str(tmp_path))
-    app._timelapse_cache.clear()
+    app.ARCHIVE._cache.clear()
     raw = tmp_path / "front"
     raw.mkdir()
     now = datetime.now()
@@ -560,24 +562,25 @@ def test_timelapse_reply_is_gzipped_when_asked(server, cookies, frames_dir):  # 
 
 def test_timelapse_cache_keeps_bytes_and_is_bounded(frames_dir, monkeypatch):
     import app
-    app._timelapse_cache.clear()
-    first = app.timelapse_reply("front", "hour")
-    assert isinstance(first, bytes) and app.timelapse_reply("front", "hour") is first  # the same bytes, no new read
-    packed = app.timelapse_reply("front", "hour", gzipped=True)
-    assert packed is app.timelapse_reply("front", "hour", gzipped=True) and packed != first  # compressed once
+    import gallery_archive
+    app.ARCHIVE._cache.clear()
+    first = app.ARCHIVE.timelapse_reply("front", "hour")
+    assert isinstance(first, bytes) and app.ARCHIVE.timelapse_reply("front", "hour") is first  # the same bytes, no new read
+    packed = app.ARCHIVE.timelapse_reply("front", "hour", gzipped=True)
+    assert packed is app.ARCHIVE.timelapse_reply("front", "hour", gzipped=True) and packed != first  # compressed once
     for period in ("today", "days"):
-        app.timelapse_reply("front", period)
+        app.ARCHIVE.timelapse_reply("front", period)
     for n in (2, 3, 4):
-        app.timelapse_reply("front", None, day=app.parse_timelapse_day(f"2026-01-0{n}"))
-    assert len(app._timelapse_cache) == app.TIMELAPSE_CACHE_ENTRIES  # the day list and a day count like the periods
-    monkeypatch.setattr(app, "TIMELAPSE_CACHE_SECONDS", 0)  # expired: read again
-    assert app.timelapse_reply("front", "hour") is not first
-    assert len(app._timelapse_cache) <= app.TIMELAPSE_CACHE_ENTRIES
+        app.ARCHIVE.timelapse_reply("front", None, day=app.parse_timelapse_day(f"2026-01-0{n}"))
+    assert len(app.ARCHIVE._cache) == gallery_archive.TIMELAPSE_CACHE_ENTRIES  # the day list and a day count like the periods
+    monkeypatch.setattr(gallery_archive, "TIMELAPSE_CACHE_SECONDS", 0)  # expired: read again
+    assert app.ARCHIVE.timelapse_reply("front", "hour") is not first
+    assert len(app.ARCHIVE._cache) <= gallery_archive.TIMELAPSE_CACHE_ENTRIES
     for period in ("today", "hour", "today", "days"):
-        app.timelapse_reply("front", period)
+        app.ARCHIVE.timelapse_reply("front", period)
     for n in range(1, 12):  # a user paging through the days does not grow the cache
-        app.timelapse_reply("front", None, day=app.parse_timelapse_day(f"2026-02-{n:02d}"))
-    assert len(app._timelapse_cache) <= app.TIMELAPSE_CACHE_ENTRIES
+        app.ARCHIVE.timelapse_reply("front", None, day=app.parse_timelapse_day(f"2026-02-{n:02d}"))
+    assert len(app.ARCHIVE._cache) <= gallery_archive.TIMELAPSE_CACHE_ENTRIES
     assert [app.accepts_gzip(h) for h in (None, "", "gzip", "br, gzip", "gzip;q=0", "gzip; q=0.0", "identity")] == [
         False, False, True, True, False, False, False]
 
@@ -694,15 +697,16 @@ def test_timelapse_days_are_capped_and_cheap(frames_dir, monkeypatch):
     from datetime import timedelta
 
     import app
+    from gallery_archive import TIMELAPSE_DAYS_MAX
     raw, now = frames_dir
     old = now - timedelta(days=1000)
     (raw / (zorcam_config.frame_name(old) + ".jpg")).write_bytes(b"x")
-    days = app.timelapse_days("front", now)["days"]
-    assert len(days) == app.TIMELAPSE_DAYS_MAX and days[-1]["d"] == now.date().isoformat()
-    assert days[0]["d"] == (now.date() - timedelta(days=app.TIMELAPSE_DAYS_MAX - 1)).isoformat()
+    days = app.ARCHIVE.timelapse_days("front", now)["days"]
+    assert len(days) == TIMELAPSE_DAYS_MAX and days[-1]["d"] == now.date().isoformat()
+    assert days[0]["d"] == (now.date() - timedelta(days=TIMELAPSE_DAYS_MAX - 1)).isoformat()
     # nothing at all (a new camera without folders): just today
     monkeypatch.setattr(app, "BASE_DIR", str(raw.parent / "elsewhere"))
-    assert app.timelapse_days("front", now) == {"days": [{"d": now.date().isoformat(), "frames": 0, "clips": 0}],
+    assert app.ARCHIVE.timelapse_days("front", now) == {"days": [{"d": now.date().isoformat(), "frames": 0, "clips": 0}],
                                                  "today": now.date().isoformat()}
 
 
@@ -838,3 +842,102 @@ def test_sign_out_on_other_devices_through_the_cloud(server, tunnel):  # noqa: F
     finally:
         zorcam_cloud.remove()
         app._cloud_sessions.pop("bob", None)
+
+
+def test_local_identity_discovery_and_event_recipients(server, tunnel, cookies, monkeypatch):  # noqa: F811
+    """[SPEC-004 AC-5] The owner selects stable IDs and Live-only viewers have no archive access."""
+    import app
+    pair_locally()
+    try:
+        admin = {"X-Zorcam-Identity": identity("dev1234567", "admin")}
+        viewer = {"X-Zorcam-Identity": identity("dev1234567", "bob")}
+        live = {"X-Zorcam-Identity": identity("dev1234567", "guest")}
+        status, _, body = request(tunnel, "GET", "/cloud/v1/users", headers=admin)
+        assert status == 200
+        listed = {row["name"]: row["id"] for row in json.loads(body)["users"]}
+        assert "admin" not in listed
+        assert listed["bob"] == zorcam_users.user_id("bob")
+        assert listed["guest"] == zorcam_users.user_id("guest")
+        assert request(tunnel, "GET", "/cloud/v1/users", headers=viewer)[0] == 403
+        assert request(server, "GET", "/cloud/v1/users", headers=admin, cookie=cookies["admin"])[0] == 404
+        for headers, can_view in ((admin, True), (viewer, True), (live, False)):
+            status, _, body = request(tunnel, "GET", "/cloud/v1/cameras", headers=headers)
+            assert status == 200 and json.loads(body)["can_view_events"] is can_view
+        old = {"X-Zorcam-Identity": identity("dev1234567", "bob", raw=True)}
+        assert request(tunnel, "GET", "/cloud/v1/cameras", headers=old)[0] == 302
+        queued = []
+        enqueued = threading.Event()
+
+        def collect(event):
+            queued.append(event)
+            enqueued.set()
+
+        monkeypatch.setattr(app._cloud_events, "put_nowait", collect)
+        assert request(server, "POST", "/internal/motion", json.dumps({"camera": "front", "name": "x"}),
+                       headers=motion_headers())[0] == 200
+        assert enqueued.wait(2)
+        assert "admin" in queued[0][3]
+        assert zorcam_users.user_id("bob") in queued[0][3] and zorcam_users.user_id("guest") not in queued[0][3]
+        assert queued[0][4] == "dev1234567"
+    finally:
+        zorcam_cloud.remove()
+
+
+def test_recreated_user_loses_old_signed_access_and_offline_revocation_is_retried(server, tunnel, monkeypatch):  # noqa: F811
+    """[SPEC-004 AC-6] Stable IDs revoke cookies and remain queued until confirmed by this binding."""
+    import access_store
+    user = "revoked-member"
+    old_id = zorcam_users.set_user(user, "viewer", "old-password")
+    pair_locally()
+    try:
+        headers = {"X-Zorcam-Identity": identity("dev1234567", old_id, raw=True)}
+        assert request(tunnel, "GET", "/cloud/v1/cameras", headers=headers)[0] == 200
+        assert zorcam_users.delete_user(user.upper())
+        assert zorcam_users.set_user(user, "viewer", "new-password") != old_id
+        assert request(tunnel, "GET", "/cloud/v1/cameras", headers=headers)[0] == 302
+        assert old_id in access_store.revocations()
+        results = [(503, {}), (200, {"ok": True})]
+        sent = []
+        def call(data, method, path, body):
+            sent.append((data["device_id"], method, path, body["revoked"]))
+            return results.pop(0)
+        monkeypatch.setattr(zorcam_cloud, "call", call)
+        zorcam_cloud.flush_revocations(zorcam_cloud.load())
+        assert old_id in access_store.revocations()
+        zorcam_cloud.flush_revocations(zorcam_cloud.load())
+        assert old_id not in access_store.revocations()
+        assert sent[0] == sent[1] and old_id in sent[0][3]
+        stale = {**zorcam_cloud.load(), "access_generation": "0" * 32}
+        zorcam_cloud.save(stale)
+        assert request(tunnel, "GET", "/cloud/v1/cameras",
+                       headers={"X-Zorcam-Identity": identity("dev1234567", "admin")})[0] == 302
+    finally:
+        zorcam_cloud.remove()
+        zorcam_users.delete_user(user)
+
+
+def test_webrtc_cannot_use_a_session_from_another_origin(server, tunnel, cookies, monkeypatch):  # noqa: F811
+    """[SPEC-004 AC-6] Signaling checks scope before forwarding an offer."""
+    import app
+    pair_locally()
+    try:
+        signed = {"X-Zorcam-Identity": identity("dev1234567", "bob")}
+        status, headers, _ = request(tunnel, "GET", "/cloud/v1/cameras", headers=signed)
+        assert status == 200
+        cloud_cookie = headers["Set-Cookie"].split(";", 1)[0]
+        forwarded = []
+
+        def accept(handler, camera, offer, cloud, scope):
+            forwarded.append((camera, offer, cloud))
+            handler.send_response(204)
+            handler.end_headers()
+
+        monkeypatch.setattr(app.Handler, "webrtc_answer", accept)
+        path = "/live/webrtc?cam=front"
+        assert request(server, "POST", path, "offer", cookie=cloud_cookie)[0] == 401
+        assert request(tunnel, "POST", path, "offer", cookie=cookies["bob"])[0] == 401
+        assert request(tunnel, "POST", path, "offer", cookie=cloud_cookie)[0] == 401
+        assert request(tunnel, "POST", path, "offer", cookie=cookies["bob"], headers=signed)[0] == 204
+        assert forwarded == [("front", b"offer", True)]
+    finally:
+        zorcam_cloud.remove()

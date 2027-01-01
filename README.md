@@ -29,7 +29,7 @@ WebRTC from the internet: forward port 8555 (TCP and UDP) to the Pi on the route
 
 The gallery can be added to the Home Screen as a separate app. Open the gallery in Safari, tap Share, then Add to Home Screen. While the gallery is open in Safari on an iPhone or iPad, the header shows the Apple logo: tapping it shows these steps. The app opens straight on the Live tab, without the address bar and Safari panels, with its own icon. On Android and in a regular browser the gallery works as a web page; Chrome on Android may also offer to install it.
 
-Sign-in is remembered for a year and extended on every visit, so it does not expire while the app is used. Sessions are stored in `/var/lib/zorcam-nvr/config/sessions.json` (mode 600, token hashes only), so they survive gallery and Pi restarts. With a valid session the sign-in page goes straight to Live. Sign out is on the Settings page (the Settings tab in the bottom bar, Users); it deletes the session. "Sign out on other devices" next to it ends every other session of the same user and keeps the one you are in (through the cloud, the user's cloud session is the one that stays when pressed there; pressed at home, it ends too, and the next request through the cloud signs in again by the cloud's identity: access through the cloud is taken away in the cloud app). The admin has "End the sessions" (with a confirmation) for each other user in Settings → Users.
+Sign-in is remembered for a year and extended on every visit, so it does not expire while the app is used. Sessions are stored in `/var/lib/zorcam-nvr/config/access.sqlite3` (mode 600, token hashes only), so they survive gallery and Pi restarts. With a valid session the sign-in page goes straight to Live. Sign out is on the Settings page (the Settings tab in the bottom bar, Users); it deletes the session. "Sign out on other devices" next to it ends every other session of the same user and keeps the one you are in (through the cloud, the user's cloud session is the one that stays when pressed there; pressed at home, it ends too, and the next request through the cloud signs in again by the cloud's identity: access through the cloud is taken away in the cloud app). The admin has "End the sessions" (with a confirmation) for each other user in Settings → Users.
 
 **Wrong passwords.** After 5 wrong passwords in a row for one name, signing in under that name is closed for 1 minute, then 2, 4, 8 and at most 15 minutes (each further wrong password doubles the pause; the right one resets the count). The name counts as typed, in any case of letters, whether such a user exists or not, so the answer never tells that. The pause closes the name even for the right password (up to 15 minutes), so anyone who can reach the sign-in page can lock `admin` out for a while; to get in at once, restart the gallery (`sudo systemctl restart zorcam-nvr-gallery`): the counters are only in memory. Besides that an address may fail 30 times in 5 minutes. The counters are only in memory (a restart of the gallery clears them). Behind a reverse proxy on this device (nginx for HTTPS) every connection comes from the proxy: list its address in `[gallery] trusted_proxies` (IP addresses separated by commas, empty by default, e.g. `trusted_proxies = 127.0.0.1`), and for a connection from it the client address is the last entry of `X-Forwarded-For`, the one the proxy added. The password is at least 6 characters.
 
@@ -49,7 +49,7 @@ The Settings tab in the bottom bar opens the Settings page for every role. It ha
 
 **Motion zones.** For `admin`, the camera form (Settings → Change) has a "Motion zones" row. It opens the camera's frame with a 16×9 grid: paint cells with a finger (a tap or a stroke switches them; the page does not scroll while painting), then choose "Leave out" (painted cells are not counted) or "Count only them" (only painted cells are counted). Nothing painted means no zones. The detector measures the change over the counted cells only, relative to their area but never relative to less than 5% of the frame, and the motion box on the poster stays inside them; `motion_threshold` is the same for all cameras. If everything is left out, the screen warns that motion will not be detected. The zones are in `/var/lib/zorcam-nvr/config/motion_zones.json` (mode 600; for each camera ID its mode and 144 cells `0`/`1`, row by row), not in `cameras.json`: saving them does not restart the camera, the detector notices the file within a few seconds. Deleting a camera removes its zones.
 
-**Links without login.** For `admin`, the camera form has a "Links without login" row, and in Live every camera has a square "Share" button (for `admin` only; not in the embedded Live and not on the link page) that opens the same page, with "Back" leading to that camera's Live. A link (`/s/<token>`) opens only the Live of that one camera, for anyone who has it, without signing in: no recordings, snapshots, camera control, settings or other cameras. On the page of the row you create a link (a name, and a term: 1, 7, 30 days or no expiry), copy it or send it with "Share", and delete it; there can be several links per camera. The full link is shown once, right after creating it: only a hash of the token is stored (`/var/lib/zorcam-nvr/config/shares.json`, mode 600, with the camera, name, term and the time of the last opening, written at most once an hour), the token is not in the journal (the gallery writes `/s/***` instead). The link is a home one: the address the page was opened by, or, when the page was opened through the Zorcam cloud, the address of the device in the home network (`http://<device IP>`); it does not open from the internet. An expired or deleted link, a deleted or switched-off camera: "Camera unavailable". The link page has its own Home Screen name (the camera) and icon: open the link in Safari, tap Share, then Add to Home Screen, and the camera opens full screen. At most `[gallery] share_viewers_max` people (1-10, default 3, all links together; signed-in users are not counted) can watch at the same time; one more sees "Too many viewers, try again later". Deleting a camera deletes its links.
+**Links without login.** For `admin`, the camera form has a "Links without login" row, and in Live every camera has a square "Share" button (for `admin` only; not in the embedded Live and not on the link page) that opens the same page, with "Back" leading to that camera's Live. A link (`/s/<token>`) opens only the Live of that one camera, for anyone who has it, without signing in: no recordings, snapshots, camera control, settings or other cameras. On the page of the row you create a link (a name, and a term: 1, 7, 30 days or no expiry), copy it or send it with "Share", and delete it; there can be several links per camera. The full link is shown once, right after creating it: only a hash of the token is stored (`/var/lib/zorcam-nvr/config/access.sqlite3`, mode 600, with the camera, name, term and the time of the last opening, written at most once an hour), the token is not in the journal (the gallery writes `/s/***` instead). The link is a home one: the address the page was opened by, or, when the page was opened through the Zorcam cloud, the address of the device in the home network (`http://<device IP>`); it does not open from the internet. An expired or deleted link, a deleted or switched-off camera: "Camera unavailable". The link page has its own Home Screen name (the camera) and icon: open the link in Safari, tap Share, then Add to Home Screen, and the camera opens full screen. At most `[gallery] share_viewers_max` people (1-10, default 3, all links together; signed-in users are not counted) can watch at the same time; one more sees "Too many viewers, try again later". Deleting a camera deletes its links.
 
 **Switch a camera off** without deleting it: the switch next to it in Settings → Cameras (or Change → Camera on). A switched-off camera is not connected, the detector and go2rtc leave it alone, it is not in Live or the cloud, and the "no frames" check skips it; its recordings, settings and password stay, and the same switch turns it on again (the camera is checked then, as when it is added).
 
@@ -104,7 +104,7 @@ All interface texts are in `app/common/zorcam_i18n.py`. Settings files (`zorcam.
 | `viewer` | Live, videos, frames, motion push notifications; Settings: language and sign-out |
 | `admin` | everything: the same + General settings, cameras, status and users on Settings, `/config`, deleting recordings; there is one administrator, named `admin` |
 
-The setup wizard creates only `admin`. `admin` adds the other users on Settings → Users → New user: a name (no spaces, up to 32 characters; `admin` is taken; letter case does not matter at sign-in, so `Slava` and `slava` are one name), the role, Viewer (`viewer`: Live, Videos, Timelapse, motion notifications) or Live (`liveviewer`: Live only), a password and the cameras they can see (all by default). For every user the same tab changes the role, the password (empty: keep it; a new password ends that user's sessions on other devices) and the access to each camera, and has Delete the user; `admin` has only the password. Names cannot be changed in the interface. A camera switched off disappears from the user's Live, Videos and Timelapse, its stream and files are closed to them and its motion push notifications do not reach them. A new camera is closed to every user but `admin` until admin switches it on for them on Users; Settings reminds of that after a camera is added. All users are stored in `/var/lib/zorcam-nvr/config/users.json` (mode 600, PBKDF2 password hashes, `cameras` — the cameras a user can see); they can also be changed on the Pi (a user created with the command sees no camera until they are switched on on Users):
+The setup wizard creates only `admin`. `admin` adds the other users on Settings → Users → New user: a name (no spaces, up to 32 characters; `admin` is taken; letter case does not matter at sign-in, so `Slava` and `slava` are one name), the role, Viewer (`viewer`: Live, Videos, Timelapse, motion notifications) or Live (`liveviewer`: Live only), a password and the cameras they can see (all by default). For every user the same tab changes the role, the password (empty: keep it; a new password ends that user's sessions on other devices) and the access to each camera, and has Delete the user; `admin` has only the password. Names cannot be changed in the interface. A camera switched off disappears from the user's Live, Videos and Timelapse, its stream and files are closed to them and its motion push notifications do not reach them. A new camera is closed to every user but `admin` until admin switches it on for them on Users; Settings reminds of that after a camera is added. All users are stored in `/var/lib/zorcam-nvr/config/access.sqlite3` (mode 600, PBKDF2 password hashes, `cameras` — the cameras a user can see); they can also be changed on the Pi (a user created with the command sees no camera until they are switched on on Users):
 ```bash
 sudo -u zorcam-nvr python3 /opt/zorcam-nvr/gallery/zorcam_users.py set NAME ROLE   # create, or change the password and role (admin: only the user admin); asks for the password twice
 sudo -u zorcam-nvr python3 /opt/zorcam-nvr/gallery/zorcam_users.py del NAME
@@ -139,7 +139,7 @@ Each user (`viewer` and `admin`) chooses what to be notified about in Settings �
 - **iPhone.** iOS 16.4+ is required, and notifications work only in the Home Screen app.
 - **HTTPS.** The gallery must be opened over HTTPS (for example, via your router's dynamic DNS domain with a certificate). Over `http://` the browser does not allow subscribing. Add the Home Screen app from the HTTPS address.
 - **How it works.** `zorcam-nvr-capture` reports motion to the gallery with `POST http://127.0.0.1/internal/motion` and the secret from `/var/lib/zorcam-nvr/config/internal_token` (mode 600, made by the gallery at start) in the `X-Zorcam-Internal` header; requests not from localhost, through the cloud tunnel port or without the secret are rejected. The gallery encrypts the notification and sends it to the browser's push service (Apple, Google, Mozilla) using the Web Push standard with VAPID. The code is in `app/gallery/push.py`, with `python3-cryptography` as the only dependency.
-- **Files.** The VAPID key and subscriptions are stored in `/var/lib/zorcam-nvr/config/vapid_private.pem` and `push_subscriptions.json` (mode 600). If the key is deleted, every device has to subscribe again.
+- **Files.** The VAPID key and subscriptions are stored in `/var/lib/zorcam-nvr/config/vapid_private.pem` and `access.sqlite3` (mode 600). If the key is deleted, every device has to subscribe again.
 
 ## Zorcam cloud
 
@@ -147,9 +147,9 @@ Optional: open the Pi from anywhere without port forwarding or a public IP, all 
 
 1. **Connect.** Settings → General → Zorcam cloud → the cloud address → Connect. The gallery shows a code valid for 10 minutes.
 2. **Enter the code.** In the cloud app (`https://cloud.<cloud domain>`, sign in with Yandex ID) → Connect a Pi → the code. In a few seconds the Pi is online: the gallery opens at `https://<id>.devices.<cloud domain>` as the same gallery user, without its password (the owner signs in as `admin`). The Pi takes this address from the cloud and renews it itself (once a minute, together with the tunnel settings): if the cloud moves it, nothing needs to be done on the Pi, and the Yandex skill addresses below follow it. Settings → General → Zorcam cloud shows who the owner is: the display name of the cloud account (the cloud tells it, the device renews it once a minute).
-3. **Invite.** In the app: Devices → the Pi → Invite → a gallery user name (the role and cameras are set as usual, Settings → Users). The link is valid 7 days, for one Yandex ID sign-in.
+3. **Invite.** In the app: Devices → the Pi → Invite → choose a gallery user (the role and cameras are set as usual, Settings → Users). The link is valid 7 days, for one Yandex ID sign-in.
 
-How it works: after pairing the `zorcam-nvr-cloud` service (user `zorcam-nvr`) keeps an frpc tunnel to the cloud over `wss` on port 443 (the Pi connects out, no router ports) and reports once a minute that it is up. The cloud confirms every request with a signed 60-second token (`X-Zorcam-Identity`, the cloud key comes with the pairing); the gallery takes it only on its tunnel port (`127.0.0.1:8081`, which only frpc connects to; the same port carries the Yandex Smart Home addresses and the client address `X-Zorcam-Client-IP`; on port 80 these headers are ignored, so a reverse proxy on the device, for example nginx with HTTPS, does not turn requests from the internet into the cloud's) and then applies that user's role and cameras from `users.json`. About motion the cloud learns the camera (its ID and name), the time and the names of the gallery users who can see that camera, no snapshot. State: `/var/lib/zorcam-nvr/config/cloud.json` (mode 600). Unlink with "Disconnect from the cloud" in the gallery or in the app. Log: `journalctl -u zorcam-nvr-cloud`.
+How it works: after pairing the `zorcam-nvr-cloud` service (user `zorcam-nvr`) keeps an frpc tunnel to the cloud over `wss` on port 443 (the Pi connects out, no router ports) and reports once a minute that it is up. The cloud confirms every request with a signed 60-second token (`X-Zorcam-Identity`, the cloud key comes with the pairing); the gallery takes it only on its tunnel port (`127.0.0.1:8081`, which only frpc connects to; the same port carries the Yandex Smart Home addresses and the client address `X-Zorcam-Client-IP`; on port 80 these headers are ignored, so a reverse proxy on the device, for example nginx with HTTPS, does not turn requests from the internet into the cloud's) and then applies that user's role and cameras from the device access database. About motion the cloud learns the camera (its ID and name), the time and the IDs of the gallery users with archive access to that camera, no snapshot. State: `/var/lib/zorcam-nvr/config/cloud.json` (mode 600). Unlink with "Disconnect from the cloud" in the gallery or in the app. Log: `journalctl -u zorcam-nvr-cloud`.
 
 **Timelapse.** The Timelapse tab opens the latest day with snapshots. Press Play to start. The picture shows the frame time in the device's time zone. At home and through the cloud, the speed selector sits between the picture and the timeline. The slider points down at the current position relative to the red motion marks.
 
@@ -249,7 +249,7 @@ app/gallery/brand.py           the optional look of a build made on top of the c
 app/go2rtc/go2rtc.yaml         go2rtc config: RTSP -> WebRTC for Live (systemd: zorcam-nvr-go2rtc)
 app/common/zorcam_config.py     zorcam.conf and cameras.json: reading, checking, writing; RTSP URLs for go2rtc
 app/common/zorcam_i18n.py       interface texts in English and Russian
-app/gallery/zorcam_users.py     users and roles (users.json)
+app/gallery/zorcam_users.py     users and roles (local SQLite)
 app/install.sh                 install / update on the Pi
 app/uninstall.sh               removal of Zorcam from the Pi
 app/debug.sh                   extended debugging on/off, collecting logs
@@ -283,6 +283,17 @@ vcgencmd measure_temp    # under 70 °C in normal work
 Anything other than `0x0` means the power supply or its cable is too weak (`0x50000`: the voltage dropped and the CPU was throttled). Diagnosing freezes is described in Debugging.
 
 ## Installation
+
+The local access database is created on a fresh install. For an image built with
+`ZORCAM_NO_START=1`, initialize access on the target Pi before starting the services:
+
+```bash
+sudo -u zorcam-nvr python3 /opt/zorcam-nvr/gallery/zorcam_users.py init
+```
+
+Installations with the previous JSON access files need a separate clean transition.
+The normal installer preserves those files. After a clean transition, add the cameras
+and users again and connect Cloud with a fresh pairing code.
 
 Run every command on the Pi as a user with `sudo`, e.g. `admin`, from any folder: the commands use full paths. The services themselves run as their own system user `zorcam-nvr` (no password, no login, no `sudo`): the program is in `/opt/zorcam-nvr` (read-only for it), the settings in `/var/lib/zorcam-nvr/config` (only `zorcam-nvr` can read them) and the recordings in `/var/lib/zorcam-nvr/recordings` (`install.sh` adds your user to the `zorcam-nvr` group to read them). You need a Raspberry Pi with Debian 13 (Raspberry Pi OS), `sudo` rights, internet access and an IP camera with an H.264 RTSP stream.
 
@@ -377,23 +388,26 @@ Repository folders go here:
 
 Zorcam is installed on a clean Pi. Running the script again is safe: only what changed is updated and only the affected services are restarted. The gallery listens on port 80 through `AmbientCapabilities=CAP_NET_BIND_SERVICE` while running as the user `zorcam-nvr` (`NoNewPrivileges`, `ProtectSystem=full`, `ProtectHome=yes`, `PrivateDevices=yes`: it cannot gain rights, change the system, read the home folders or open disk devices). The gallery itself deletes old frames and clips by each camera's retention in `cameras.json`.
 
-For building a system image (a chroot where systemd does not run) there is a mode set by the environment: `sudo ZORCAM_NO_START=1 app/install.sh` (it may run as root there). It installs the packages, go2rtc, frpc, the program files and the units, and enables the services, but starts nothing: no `daemon-reload`, restart or waiting for the services. Nothing unique to a device is made: the internal token, the push key and the sessions are created by the services on their first start. Without the variable the script behaves as above.
+For a system image prepared in a chroot, run `sudo ZORCAM_NO_START=1 app/install.sh`.
+It installs the program and enables units for first boot. Initialize each target Pi's
+access database with the command under Installation before opening the gallery.
 
 ### Update
 
-Run the same script on a fresh copy of the program. The latest version (`main`):
+Use the approved release and a verified backup. A recorder with the old JSON
+access files needs a separate clean transition. A SQLite installation requires
+updated and rollback builds that use the same schema.
+
+With `tag` set to the approved, compatible release, run the installer and read
+the installed BUILD only if installation succeeds.
 
 ```bash
-cd ~/zorcam-nvr && git fetch --tags --force origin && git checkout -q main && git pull -q --ff-only && ./app/install.sh 2>&1 | tail -n 60; git log -1 --oneline
+cd ~/zorcam-nvr
+git fetch --tags origin && git switch --detach "$tag" && ./app/install.sh && cat /opt/zorcam-nvr/gallery/BUILD
 ```
 
-A release (here `0.5.4`):
-
-```bash
-cd ~/zorcam-nvr && git fetch --tags --force origin && git checkout -q 0.5.4 && ./app/install.sh 2>&1 | tail -n 60; git log -1 --oneline
-```
-
-`--force` takes a release tag that was moved after you fetched it; without it git refuses, and the steps after it do not run. The last line shows the commit that is now installed, and Settings → Status shows the version. If the command prints only an error of git, nothing was installed: fix it and run the command again.
+Check Live and a new recording before accepting the build. Use the workspace
+operator in managed installations for the verified backup and promotion.
 
 ## Storage
 
@@ -504,4 +518,5 @@ Anything you answer "no" to stays in place, so you can, for example, reinstall a
 ## Third-party components
 
 - **hls.js 1.7.3** (Live in HLS for browsers other than Safari): `app/gallery/static/hls.min.js`, the unchanged `dist/hls.min.js` of the npm package, served by the gallery itself. Licence Apache-2.0, copyright Dailymotion and Brightcove; the licence text and the file's checksum are in `app/gallery/static/hls.LICENSE.txt`. Source: <https://github.com/video-dev/hls.js>.
-- **go2rtc** and **frp (frpc)**: separate programs that `install.sh` downloads from their releases on GitHub, with a checksum check (not part of this repository). A version other than the tested one (`GO2RTC_VERSION`, `FRP_VERSION`) has no checksum in `install.sh` and is not installed; to install it anyway, start `install.sh` with `ZORCAM_ALLOW_UNVERIFIED=1`.
+- **go2rtc 1.9.14**. The [Zorcam variant](app/go2rtc/lease/README.md) closes each WebRTC viewer independently. The installer checks the Linux binary from the matching Community release against the SHA-256 in this source tree before running it. The release includes the licence notices. Recovery with `ZORCAM_GO2RTC_MODE=stock` uses HLS.
+- **frp (frpc)**. The installer downloads the tunnel client from the official GitHub release and checks the published SHA-256 for the default version.

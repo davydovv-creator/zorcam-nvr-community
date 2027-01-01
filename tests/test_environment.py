@@ -12,6 +12,12 @@ from conftest import REPO, SRC
 
 PROBE = r"""
 import json, sys
+import zorcam_users
+import zorcam_cloud
+zorcam_users.initialize()
+saved = json.loads(sys.argv[1])
+if saved:
+    zorcam_cloud.save({**saved, "access_generation": zorcam_users.generation(), "local_user_version": 2})
 import app
 cloud = app.cloud_section("en", "x")
 main = app.render("live", role="admin", user="admin")
@@ -25,8 +31,6 @@ def stand(tmp_path, env=None, cloud_url=None, cloud=None):
     """The gallery module imported as on a device with `environment = <env>` (None: the line is absent)."""
     state = tmp_path / "state"
     (state / "config").mkdir(parents=True)
-    if cloud:
-        (state / "config" / "cloud.json").write_text(json.dumps(cloud), encoding="utf-8")
     if env:
         (state / "config" / "zorcam.conf").write_text(f"[gallery]\nenvironment = {env}\n", encoding="utf-8")
     run_env = {k: v for k, v in os.environ.items() if not k.startswith("ZORCAM_")}
@@ -35,7 +39,8 @@ def stand(tmp_path, env=None, cloud_url=None, cloud=None):
                        os.path.join(SRC, d) for d in ("common", "gallery", "storage")))
     if cloud_url:
         run_env["ZORCAM_CLOUD_URL"] = cloud_url
-    out = subprocess.run([sys.executable, "-c", PROBE], env=run_env, cwd=REPO, check=True, capture_output=True, text=True)
+    out = subprocess.run([sys.executable, "-c", PROBE, json.dumps(cloud)], env=run_env, cwd=REPO,
+                         check=True, capture_output=True, text=True)
     return json.loads(out.stdout.splitlines()[-1])
 
 

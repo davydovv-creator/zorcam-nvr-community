@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 import subprocess
 import sys
 
@@ -9,7 +10,8 @@ import zorcam_users
 
 @pytest.fixture(autouse=True)
 def users_file(tmp_path, monkeypatch):
-    monkeypatch.setattr(zorcam_users, "USERS_FILE", str(tmp_path / "users.json"))
+    monkeypatch.setattr(zorcam_users, "USERS_FILE", str(tmp_path / "access.sqlite3"))
+    zorcam_users.initialize()
 
 
 def test_set_verify_delete():
@@ -43,9 +45,9 @@ def test_a_user_created_on_the_pi_sees_no_camera():
 
 def test_passwords_are_not_stored(tmp_path):
     zorcam_users.set_user("admin", "admin", "plain-password")
-    text = (tmp_path / "users.json").read_text(encoding="utf-8")
-    assert "plain-password" not in text
-    assert oct((tmp_path / "users.json").stat().st_mode & 0o777) == "0o600"
+    text = (tmp_path / "access.sqlite3").read_bytes()
+    assert b"plain-password" not in text
+    assert oct((tmp_path / "access.sqlite3").stat().st_mode & 0o777) == "0o600"
 
 
 @pytest.mark.parametrize("name,role,password", [
@@ -64,12 +66,12 @@ def test_rejects_bad_input(name, role, password):
         zorcam_users.set_user(name, role, password)
 
 
-def test_only_known_roles_are_loaded(tmp_path):
-    import json
-    (tmp_path / "users.json").write_text(json.dumps({
-        "v": {"role": "viewer", "salt": "00", "hash": "x"}, "old": {"role": "superuser", "salt": "00", "hash": "x"},
-        "junk": "x"}), encoding="utf-8")
-    assert {n: v["role"] for n, v in zorcam_users.load().items()} == {"v": "viewer"}
+def test_only_known_roles_can_be_saved():
+    import access_store
+    with pytest.raises(access_store.Unavailable), zorcam_users.database(write=True) as db:
+        db.execute("INSERT INTO users (id,name,name_key,role,salt,hash) VALUES (?,?,?,?,?,?)",
+                   ("uid", "root", "root", "superuser", "00", "x"))
+    assert not zorcam_users.load()
 
 
 def test_names_are_found_without_regard_to_case():
@@ -94,13 +96,16 @@ def test_the_installer_mark_is_set_only_by_initial_and_cleared_by_any_other_pass
     assert not zorcam_users.is_initial("nobody") and not zorcam_users.is_initial("")
     zorcam_users.set_user("bob", "viewer", "secret1")
     zorcam_users.set_cameras("bob", {"yard"})
-    zorcam_users.set_user("bob", "viewer", "secret2", initial=True)  # what else the user has stays
-    assert zorcam_users.cameras_of("bob") == {"yard"} and zorcam_users.load()["bob"]["initial"] is True
+    with pytest.raises(ValueError, match="administrator"):
+        zorcam_users.set_user("bob", "viewer", "secret2", initial=True)
+    zorcam_users.set_user("bob", "viewer", "secret2")
+    assert zorcam_users.cameras_of("bob") == {"yard"} and "initial" not in zorcam_users.load()["bob"]
 
 
 def cli(tmp_path, *args, stdin=""):
     """zorcam_users.py as the installer of a build runs it (sudo -u zorcam-nvr python3 …/zorcam_users.py …)."""
-    env = {**os.environ, "ZORCAM_USERS": str(tmp_path / "users.json")}
+    common = str(Path(zorcam_users.__file__).resolve().parents[1] / "common")
+    env = {**os.environ, "ZORCAM_USERS": str(tmp_path / "access.sqlite3"), "PYTHONPATH": common}
     return subprocess.run([sys.executable, zorcam_users.__file__, *args], input=stdin, capture_output=True, text=True, env=env)
 
 
@@ -110,7 +115,7 @@ def test_cli_takes_the_password_from_stdin_and_marks_it_initial(tmp_path):
     assert done.returncode == 0 and "saved: admin (admin)" in done.stdout and "asks to change it" in done.stdout
     assert secret not in done.stdout + done.stderr  # the password is not echoed, and it was not an argument either
     assert zorcam_users.verify("admin", secret) == "admin" and zorcam_users.is_initial("admin")
-    assert secret not in (tmp_path / "users.json").read_text(encoding="utf-8")
+    assert secret.encode() not in (tmp_path / "access.sqlite3").read_bytes()
     # the flags in any order; CRLF and no newline at the end are fine; without --initial the mark goes
     done = cli(tmp_path, "set", "--password-stdin", "admin", "admin", stdin="owner-secret-2\r\n")
     assert done.returncode == 0 and "asks to change it" not in done.stdout

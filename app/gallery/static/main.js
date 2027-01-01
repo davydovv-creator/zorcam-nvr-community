@@ -93,6 +93,35 @@
     var c = encodeURIComponent(cam);
     return kind === 'webrtc' ? '/live/webrtc?cam=' + c : kind === 'webrtc-log' ? '/live/webrtc-log' : '/live/' + c + '/' + kind;
   }
+  // Playback IDs are scoped to one viewer and stay out of URLs and logs.
+  function watchPlayback(url, ticket, onDenied) {
+    var stopped = false, pending = false;
+    function control(action) {
+      return fetch(url, {
+        method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+        keepalive: action === 'stop',
+        headers: { 'X-Zorcam-Playback': ticket, 'X-Zorcam-Action': action }
+      });
+    }
+    var timer = setInterval(function() {
+      if (stopped || pending) return;
+      pending = true;
+      control('renew').then(function(response) {
+        if (stopped || response.status === 204) return;
+        stopped = true;
+        clearInterval(timer);
+        onDenied();
+      }).catch(function() {
+        // An offline browser cannot keep the server lease alive.
+      }).finally(function() { pending = false; });
+    }, 5000);
+    return function() {
+      if (stopped) return;
+      stopped = true;
+      clearInterval(timer);
+      control('stop').catch(function() {});
+    };
+  }
   // one Live player per camera: WebRTC via go2rtc (~0.3-0.5 s delay); if it does not connect, HLS
   function Player(wrap) {
     var cam = wrap.getAttribute('data-cam');
@@ -139,7 +168,9 @@
       clearTimeout(fallbackTimer); fallbackTimer = null;
       clearTimeout(retryTimer); retryTimer = null;
     }
+    var endPlayback = null;
     function closePc() {
+      if (endPlayback) { endPlayback(); endPlayback = null; }
       if (pc) { pc.close(); pc = null; }
     }
     // why WebRTC was abandoned: to the gallery log (journalctl -u zorcam-nvr-gallery)
@@ -220,7 +251,17 @@
           credentials: 'same-origin'
         });
       }).then(function(r) {
-        if (!r.ok) throw new Error('signaling ' + r.status);
+        if (r.status !== 201) throw new Error('signaling ' + r.status);
+        var ticket = r.headers.get('X-Zorcam-Playback');
+        if (!ticket) throw new Error('missing playback lease');
+        var release = watchPlayback(liveUrl('webrtc', cam), ticket, function() {
+          if (conn !== pc) return;
+          clearTimers();
+          closePc();
+          startHls();
+        });
+        if (conn !== pc) { release(); return; }
+        endPlayback = release;
         return r.text();
       }).then(function(answer) {
         if (conn !== pc) return;
@@ -422,7 +463,7 @@
   document.querySelectorAll('.live-wrap[data-cam]').forEach(function(w) { players.push(Player(w)); });
   function startLive() { players.forEach(function(p) { p.start(); }); }
   function stopLive() { players.forEach(function(p) { p.stop(); }); }
-  var denied = false;  // a link without login: the place among the viewers was lost
+  var denied = false;  // the link is invalid or its viewer slot was lost
   function restartLive() { if (current === 'live' && !denied) { stopLive(); startLive(); } }
   setInterval(function() {
     if (current === 'live' && !document.hidden) players.forEach(function(p) { p.check(); });
@@ -432,19 +473,19 @@
     if (!document.hidden) players.forEach(function(p) { p.resetClock(); });
   });
   // a link without login limits the viewers: WebRTC sends no requests once connected, so the page tells now and then
-  // that it is still watched; "too many" (429) means the place was lost while the page slept
+  // that it is still watched; stop after an explicit denial and keep trying after transient errors
   if (BASE) {
     var pinging = false;
     var pingTimer = setInterval(function() {
       if (document.hidden || pinging) return;
       pinging = true;
       fetch(BASE + '/ping', { cache: 'no-store' }).then(function(r) {
-        if (r.status !== 429) return;
+        if (![401, 403, 404, 429].includes(r.status)) return;
         denied = true;
         clearInterval(pingTimer);
         stopLive();
         var box = document.querySelector('.content');
-        box.textContent = T['share.too_many'];
+        box.textContent = r.status === 429 ? T['share.too_many'] : T['live.embed_unavailable'];
         box.className = 'content empty';
       }).catch(function() {}).then(function() { pinging = false; });
     }, 20000);

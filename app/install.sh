@@ -10,7 +10,7 @@
 # device is made (the internal token, the VAPID key, sessions are made by the services when they first run).
 set -euo pipefail
 
-GO2RTC_VERSION="${GO2RTC_VERSION:-1.9.14}"  # tested version; can be overridden
+GO2RTC_VERSION="${GO2RTC_VERSION:-1.9.14}"  # pinned upstream for managed Live and HLS recovery
 GO2RTC_BIN=/usr/local/bin/go2rtc
 FRP_VERSION="${FRP_VERSION:-0.61.1}"  # frpc: the tunnel to the Zorcam cloud (used only when connected in Settings)
 FRPC_BIN=/usr/local/bin/frpc
@@ -48,6 +48,14 @@ fi
 
 # ---------------------------------------------------------------- service user and folders
 step "Service user $SVC_USER"
+FRESH_ACCESS=0
+if ! sudo test -e "$STATE" && ! sudo test -L "$STATE" && ! sudo test -e "$PREFIX/gallery/BUILD"; then
+    FRESH_ACCESS=1
+elif [ "$NO_START" = 0 ]; then
+    if ! sudo -u "$SVC_USER" env "PYTHONPATH=$SRC/common" python3 "$SRC/gallery/zorcam_users.py" list >/dev/null; then
+        die "local access database unavailable; follow the clean installation or recovery instructions"
+    fi
+fi
 if ! id "$SVC_USER" >/dev/null 2>&1; then
     # a system user: no password, no login, no sudo; systemd-logind leaves its /dev/shm files alone (RemoveIPC)
     sudo useradd --system --user-group --home-dir "$STATE" --no-create-home --shell /usr/sbin/nologin "$SVC_USER"
@@ -120,22 +128,48 @@ case "$(uname -m)" in
     *) die "unknown architecture $(uname -m)" ;;
 esac
 RESTART_GO2RTC=0
-current="$("$GO2RTC_BIN" -version 2>/dev/null | awk '{print $3}' || true)"
-if [ "$current" = "$GO2RTC_VERSION" ]; then
-    ok "already installed ($asset)"
+# A version string alone cannot distinguish managed Live from stock go2rtc.
+# Check before running either a previously installed binary or a candidate.
+[ "$GO2RTC_VERSION" = 1.9.14 ] || die "unsupported go2rtc version"
+case "${ZORCAM_GO2RTC_MODE:-managed}" in
+    managed)
+        tag="$(awk -F '"' '$1 == "VERSION = " {print $2}' "$SRC/gallery/app.py")"
+        [[ "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "missing NVR release version"
+        url="https://github.com/davydovv-creator/zorcam-nvr-community/releases/download/$tag/$asset"
+        expected="$(awk -v asset="$asset" '$2 == asset && NF == 2 {print $1}' "$SRC/go2rtc/lease/SHA256SUMS")"
+        ;;
+    stock)
+        warn "stock go2rtc selected: Live will use HLS only"
+        url="https://github.com/AlexxIT/go2rtc/releases/download/v${GO2RTC_VERSION}/${asset}"
+        expected="$(known_sha256 "go2rtc-$GO2RTC_VERSION-$asset")"
+        ;;
+    *) die "invalid ZORCAM_GO2RTC_MODE" ;;
+esac
+[[ "$expected" =~ ^[a-f0-9]{64}$ ]] || die "missing or ambiguous go2rtc checksum"
+if [ -f "$GO2RTC_BIN" ] && [ -x "$GO2RTC_BIN" ] && [ ! -L "$GO2RTC_BIN" ] &&
+        [ "$(sha256sum "$GO2RTC_BIN" | cut -d' ' -f1)" = "$expected" ]; then
+    ok "already verified ($asset)"
 else
     tmp="$(mktemp)"
     trap 'rm -f "$tmp"' EXIT
-    curl -fsSL --retry 3 -o "$tmp" \
-        "https://github.com/AlexxIT/go2rtc/releases/download/v${GO2RTC_VERSION}/${asset}" \
-        || die "could not download go2rtc (access to github.com is required)"
-    check_sha256 "$tmp" "go2rtc-$GO2RTC_VERSION-$asset" \
-        || die "the downloaded go2rtc is not the released file (checksum mismatch): not installed"
-    chmod +x "$tmp"
-    "$tmp" -version >/dev/null 2>&1 || die "the downloaded go2rtc does not run on this system"
-    sudo install -m 755 "$tmp" "$GO2RTC_BIN"
+    if [ -n "${ZORCAM_GO2RTC_DIR:-}" ]; then
+        [[ "$ZORCAM_GO2RTC_DIR" = /* ]] || die "ZORCAM_GO2RTC_DIR must be absolute"
+        cp "$ZORCAM_GO2RTC_DIR/$asset" "$tmp" || die "could not read local go2rtc"
+    else
+        curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' -o "$tmp" "$url" \
+            || die "could not download the go2rtc release"
+    fi
+    [ "$(sha256sum "$tmp" | cut -d' ' -f1)" = "$expected" ] || die "go2rtc checksum mismatch"
+    staged="$(sudo mktemp "$GO2RTC_BIN.XXXXXXXX")"
+    trap 'rm -f "$tmp"; sudo rm -f "$staged"' EXIT
+    sudo install -m 755 "$tmp" "$staged"
+    [ "$(sha256sum "$staged" | cut -d' ' -f1)" = "$expected" ] || die "staged go2rtc checksum mismatch"
+    "$staged" -version >/dev/null 2>&1 || die "go2rtc does not run on this system"
+    sudo mv -fT "$staged" "$GO2RTC_BIN"
+    rm -f "$tmp"
+    trap - EXIT
     RESTART_GO2RTC=1
-    ok "installed $("$GO2RTC_BIN" -version | awk '{print $3, $4}') ($asset)"
+    ok "installed verified go2rtc ($asset)"
 fi
 
 # ---------------------------------------------------------------- frpc (Zorcam cloud, optional)
@@ -175,13 +209,13 @@ fi
 # copy SRC DST MODE -> returns 0 when the file changed
 copy() {  # the program belongs to root: the services can read it, not change it
     if cmp -s "$1" "$2"; then return 1; fi
-    sudo install -D -m "$3" "$1" "$2"
+    sudo install -D -m "$3" "$1" "$2" || die "could not install $2"
     echo "  updated $2"
     return 0
 }
 sudo_copy() {
     if sudo cmp -s "$1" "$2"; then return 1; fi
-    sudo install -m 644 "$1" "$2"
+    sudo install -m 644 "$1" "$2" || die "could not install $2"
     echo "  updated $2"
     return 0
 }
@@ -194,14 +228,23 @@ copy "$SRC/common/zorcam_media.py"    "$PREFIX/storage/zorcam_media.py" 644 || t
 copy "$SRC/capture/daemon.py"        "$PREFIX/capture/daemon.py"    755 && RESTART_CAPTURE=1 || true
 copy "$SRC/gallery/gallery_watch.py"  "$PREFIX/gallery/gallery_watch.py" 644 && RESTART_GALLERY=1 || true
 copy "$SRC/gallery/app.py"           "$PREFIX/gallery/app.py"       755 && RESTART_GALLERY=1 || true
+copy "$SRC/gallery/gallery_archive.py" "$PREFIX/gallery/gallery_archive.py" 644 && RESTART_GALLERY=1 || true
+copy "$SRC/gallery/gallery_camera_admin.py" "$PREFIX/gallery/gallery_camera_admin.py" 644 && RESTART_GALLERY=1 || true
+copy "$SRC/gallery/gallery_configuration.py" "$PREFIX/gallery/gallery_configuration.py" 644 && RESTART_GALLERY=1 || true
+copy "$SRC/gallery/gallery_forms.py" "$PREFIX/gallery/gallery_forms.py" 644 && RESTART_GALLERY=1 || true
+copy "$SRC/gallery/gallery_integrations.py" "$PREFIX/gallery/gallery_integrations.py" 644 && RESTART_GALLERY=1 || true
+copy "$SRC/gallery/gallery_user_pages.py" "$PREFIX/gallery/gallery_user_pages.py" 644 && RESTART_GALLERY=1 || true
 copy "$SRC/gallery/push.py"          "$PREFIX/gallery/push.py"      644 && RESTART_GALLERY=1 || true
 copy "$SRC/gallery/onvif.py"         "$PREFIX/gallery/onvif.py"     644 && RESTART_GALLERY=1 || true
 copy "$SRC/gallery/yandex.py"        "$PREFIX/gallery/yandex.py"    644 && RESTART_GALLERY=1 || true
 copy "$SRC/gallery/stun.py"          "$PREFIX/gallery/stun.py"      644 && RESTART_GALLERY=1 || true
 copy "$SRC/gallery/episodes.py"      "$PREFIX/gallery/episodes.py"  644 && RESTART_GALLERY=1 || true
 copy "$SRC/gallery/mqtt.py"          "$PREFIX/gallery/mqtt.py"      644 && RESTART_GALLERY=1 || true
+copy "$SRC/gallery/live_leases.py"   "$PREFIX/gallery/live_leases.py" 644 && RESTART_GALLERY=1 || true
 copy "$SRC/gallery/shares.py"        "$PREFIX/gallery/shares.py"    644 && RESTART_GALLERY=1 || true
 copy "$SRC/gallery/brand.py"          "$PREFIX/gallery/brand.py"     644 && RESTART_GALLERY=1 || true
+copy "$SRC/common/access_store.py"    "$PREFIX/gallery/access_store.py" 644 && RESTART_GALLERY=1 || true
+copy "$SRC/common/access_store.py"    "$PREFIX/cloud/access_store.py"   644 && RESTART_CLOUD=1 || true
 copy "$SRC/gallery/zorcam_users.py"   "$PREFIX/gallery/zorcam_users.py" 755 && RESTART_GALLERY=1 || true
 copy "$SRC/gallery/zorcam_html.py"    "$PREFIX/gallery/zorcam_html.py"  644 && RESTART_GALLERY=1 || true
 copy "$SRC/common/zorcam_config.py"   "$PREFIX/capture/zorcam_config.py" 644 && RESTART_CAPTURE=1 || true
@@ -250,6 +293,9 @@ ok "folders $PREFIX/capture, $PREFIX/gallery, $PREFIX/go2rtc, $PREFIX/cloud, $PR
 step "Settings"
 CONF="$CONFIG_DIR/zorcam.conf"
 as_svc() { sudo -u "$SVC_USER" "$@"; }  # the settings are readable only by the services' user
+if [ "$NO_START" = 0 ] && [ "$FRESH_ACCESS" = 1 ]; then
+    as_svc python3 "$PREFIX/gallery/zorcam_users.py" init
+fi
 if ! sudo test -f "$CONF"; then
     sudo install -o "$SVC_USER" -g "$SVC_USER" -m 644 "$SRC/../config/zorcam.conf.example" "$CONF"
     ok "created $CONF (all values are defaults, change what you need)"
@@ -389,20 +435,21 @@ else warn "nothing listens on 127.0.0.1:8081, the tunnel port of the gallery: jo
 
 echo
 ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
-has_users() {
-    as_svc python3 -c 'import sys, json; d = json.load(open(sys.argv[1])); sys.exit(0 if any(isinstance(v, dict) for v in d.values()) else 1)' \
-        "$CONFIG_DIR/users.json" 2>/dev/null
-}
+setup_pending=0
+as_svc python3 "$PREFIX/gallery/zorcam_users.py" setup-pending >/dev/null 2>&1 || setup_pending=$?
+if [ "$setup_pending" -gt 1 ]; then
+    warn "Local access store unavailable. Complete the documented clean installation before enabling setup."
+fi
 if [ "$WARNINGS" = 0 ]; then
     echo "${c_ok}Done.${c_off}"
 else
     echo "${c_warn}Done with warnings: $WARNINGS.${c_off} Send this output if you need help."
 fi
-if ! has_users; then
+if [ "$setup_pending" = 0 ]; then
     echo "Now open http://${ip:-<pi-address>}/ in a browser on the home network: the setup wizard asks for the"
     echo "general settings, the admin password and the cameras."
-elif [ -z "$CAMERA_IDS" ]; then
+elif [ "$setup_pending" = 1 ] && [ -z "$CAMERA_IDS" ]; then
     echo "Open http://${ip:-<pi-address>}/ and add a camera: Settings tab -> Cameras -> Add a camera."
-else
+elif [ "$setup_pending" = 1 ]; then
     echo "Open http://${ip:-<pi-address>}/: the Live tab should show LIVE (not LIVE · HLS) for every camera."
 fi

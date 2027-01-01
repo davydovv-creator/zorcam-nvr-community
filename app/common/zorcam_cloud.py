@@ -21,6 +21,7 @@ import urllib.error
 import urllib.request
 from contextlib import contextmanager
 
+import access_store
 import zorcam_config
 
 CLOUD_FILE = os.path.join(zorcam_config.CONFIG_DIR, "cloud.json")
@@ -91,9 +92,20 @@ def remove():
             pass
 
 
+def current_installation(data):
+    if data.get("local_user_version") != 2 or not data.get("access_generation"):
+        return False
+    try:
+        return data["access_generation"] == access_store.generation()
+    except access_store.Unavailable:
+        return False
+
+
 def state():
     """none — не подключено; pending — ждём, пока владелец введёт код; paired — подключено."""
     data = load()
+    if not current_installation(data):
+        return "none"
     if data.get("paired"):
         return "paired"
     if data.get("device_id"):
@@ -134,7 +146,7 @@ def call(data, method, path, body=None, signed=True, version=""):
         return 0, {}
 
 
-def start_pairing(server, name, version):
+def start_pairing(server, name, version, *, access_generation=None):
     """Галерея: «Подключить». Новый ключ Pi, код для владельца. (True, None) или (False, (ключ текста, поля))."""
     if Ed25519PrivateKey is None:
         return False, ("cloud.why.crypto",)
@@ -142,12 +154,13 @@ def start_pairing(server, name, version):
     if not URL_RE.fullmatch(server):
         return False, ("cloud.why.address",)
     key = Ed25519PrivateKey.generate()
-    data = {"server": server,
+    generation = access_generation or access_store.generation()
+    data = {"server": server, "access_generation": generation, "local_user_version": 2,
             "private_key": b64e(key.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
                                                   serialization.NoEncryption()))}
     public = b64e(key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
     status, reply = call(data, "POST", "/api/pair/start", {"public_key": public, "name": name, "version": version,
-                                                          "edition": zorcam_config.edition()},
+                                                          "edition": zorcam_config.edition(), "local_user_version": 2},
                          signed=False)
     if status != 200 or not reply.get("device_id"):
         return False, ("cloud.why.http", {"status": status}) if status else ("cloud.why.offline",)
@@ -162,7 +175,7 @@ def finish_pairing(version=""):
     """Сервис zorcam-nvr-cloud: владелец ввёл код? Тогда — токен туннеля и ключ облака. Возвращает state()."""
     with locked():
         data = load()
-        if not data.get("device_id") or data.get("paired"):
+        if not current_installation(data) or not data.get("device_id") or data.get("paired"):
             return state()
         status, reply = call(data, "GET", "/api/device/status", version=version)
         if status == 200 and reply.get("paired"):
@@ -180,7 +193,7 @@ def finish_pairing(version=""):
 def heartbeat(version=""):
     """Раз в минуту: облако знает, что Pi на связи. False — облако устройство забыло (отвязали в приложении)."""
     data = load()
-    if not data.get("paired"):
+    if not data.get("paired") or not current_installation(data):
         return True
     status, reply = call(data, "GET", "/api/device/status", version=version)
     if status == 401 or (status == 200 and not reply.get("paired")):
@@ -204,12 +217,33 @@ def heartbeat(version=""):
     if changed:
         with locked():
             fresh = load()
+            if fresh.get("device_id") != data["device_id"]:
+                return True
             fresh.update(changed)
             save(fresh)
         moved = sorted(changed.keys() & ADDRESS_FIELDS)
         if moved:  # в журнал сервиса zorcam-nvr-cloud (stdout); значения без токена туннеля, только адреса
             print(f"cloud: the address from the cloud changed: {', '.join(f'{k}={changed[k]}' for k in moved)}", flush=True)
+    flush_revocations(data)
     return True
+
+
+def flush_revocations(data):
+    """Retry immutable local user revocations until the bound Cloud confirms them."""
+    try:
+        ids = access_store.revocations()
+        if not ids:
+            return
+        status, reply = call(data, "POST", "/api/device/users", {"revoked": ids})
+        if status != 200 or reply.get("ok") is not True:
+            return
+        # A concurrent re-pair must not acknowledge revocations for another binding.
+        with locked():
+            fresh = load()
+            if fresh.get("device_id") == data["device_id"] and current_installation(fresh):
+                access_store.acknowledge_revocations(ids)
+    except access_store.Unavailable:
+        return
 
 
 def unlink():
@@ -221,19 +255,23 @@ def unlink():
         remove()
 
 
-def send_event(camera, camera_name, name, viewers, ts=None):
+def send_event(camera, camera_name, name, viewers, ts=None, *, expected_device=None):
     data = load()
-    if not data.get("paired"):
+    if (not data.get("paired") or not current_installation(data)
+            or (expected_device and data.get("device_id") != expected_device)):
         return None
     status, _ = call(data, "POST", "/api/device/events", {"camera": camera, "camera_name": camera_name,
                                                           "name": name, "ts": ts or time.time(), "viewers": viewers})
     return status
 
 
-def verify_identity(token):
+def verify_identity(token, *, access_generation=None, include_session=False):
     """Имя локального пользователя из X-Zorcam-Identity, если токен подписан облаком, для этого Pi и не истёк."""
     data = load()
     if not token or not data.get("paired") or not data.get("cloud_key") or Ed25519PrivateKey is None:
+        return None
+    generation = access_generation or access_store.generation()
+    if data.get("local_user_version") != 2 or data.get("access_generation") != generation:
         return None
     try:
         version, payload, sig = token.split(".")
@@ -243,10 +281,20 @@ def verify_identity(token):
         claims = json.loads(b64d(payload))
     except (ValueError, InvalidSignature):
         return None
-    if claims.get("aud") != data.get("device_id") or not claims.get("exp", 0) > time.time():
+    if not isinstance(claims, dict) or claims.get("aud") != data.get("device_id"):
+        return None
+    expires = claims.get("exp")
+    if type(expires) not in (int, float) or not expires > time.time():
         return None
     user = claims.get("user")
-    return user if isinstance(user, str) and user else None
+    if not isinstance(user, str) or not (user == "admin" or access_store.LOCAL_USER_ID.fullmatch(user)):
+        return None
+    if include_session:
+        sid = claims.get("sid")
+        if not isinstance(sid, str) or not re.fullmatch(r"[a-f0-9]{64}", sid):
+            return None
+        return user, sid
+    return user
 
 
 def frpc_config(data):

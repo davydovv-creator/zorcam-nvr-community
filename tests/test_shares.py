@@ -12,7 +12,9 @@ from urllib.parse import urlencode
 
 import pytest
 
+import access_store
 import app
+import zorcam_users
 import shares
 import zorcam_config
 from test_brand import BRAND_JSON, THEME, full_brand, make_brand, png, sha  # noqa: F401  (make_brand: fixture)
@@ -30,8 +32,12 @@ def clock():
 
 @pytest.fixture
 def store(tmp_path, monkeypatch, clock):
-    """Empty links of the gallery in a temporary file, with a clock the test winds."""
-    path = tmp_path / "shares.json"
+    """Use a separate temporary store and the same administrator identity as the gallery."""
+    path = tmp_path / "access.sqlite3"
+    access_store.initialize(path)
+    uid = zorcam_users.user_id("admin") or "u_" + "0" * 24
+    with access_store.database(path, write=True) as db:
+        db.execute("INSERT INTO users (id,name,name_key,role,salt,hash) VALUES (?,'admin','admin','admin','00','x')", (uid,))
     lines = []
     monkeypatch.setattr(app, "SHARES", shares.Shares(str(path), log=lines.append, max_viewers=lambda: app.SHARE_VIEWERS_MAX,
                                                       clock=lambda: clock[0]))
@@ -40,9 +46,8 @@ def store(tmp_path, monkeypatch, clock):
 
 
 def stored(store):
-    """The links file as text."""
-    with open(store.path) as f:
-        return f.read()
+    with store.database() as db:
+        return str([tuple(row) for row in db.execute("SELECT * FROM shares")])
 
 
 def make_share(server, cookies, camera="front", label="Neighbour", expires="never"):
@@ -87,6 +92,7 @@ def go2rtc(monkeypatch):
             asked.append(self.path.split("src=")[1])
             body = b"v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n"
             self.send_response(201)
+            self.send_header("X-Zorcam-Lease", "a" * 64)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -95,7 +101,7 @@ def go2rtc(monkeypatch):
             pass
     fake = http.server.HTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=fake.serve_forever, daemon=True).start()
-    monkeypatch.setattr(app, "GO2RTC_WEBRTC_URL", f"http://127.0.0.1:{fake.server_address[1]}/api/webrtc?src=")
+    monkeypatch.setattr(app, "GO2RTC_WEBRTC_URL", f"http://127.0.0.1:{fake.server_address[1]}/api/zorcam/whep")
     yield asked
     fake.shutdown()
     fake.server_close()
@@ -138,14 +144,12 @@ def test_labels_are_clean_and_short(store):
 
 def test_last_opened_is_written_once_an_hour(store, clock):
     item, _ = store.create("front", "a")
-    writes = []
-    real = store._save
-    store._save = lambda: (writes.append(1), real())[1]
-    assert store.opened(item["id"]) is True and len(writes) == 1
+    assert store.opened(item["id"]) is True
+    opened = store.listing("front")[0]["last_opened"]
     clock[0] += 3599
-    assert store.opened(item["id"]) is False and len(writes) == 1
+    assert store.opened(item["id"]) is False and store.listing("front")[0]["last_opened"] == opened
     clock[0] += 2
-    assert store.opened(item["id"]) is True and len(writes) == 2
+    assert store.opened(item["id"]) is True
     assert store.listing("front")[0]["last_opened"] == clock[0]
     assert store.opened("nope") is False
 
@@ -161,12 +165,12 @@ def test_delete_and_forget_camera(store):
     assert b["id"] not in stored(store)
 
 
-def test_a_broken_file_is_no_links(tmp_path):
-    path = tmp_path / "shares.json"
-    for text in ("", "not json", "[]", '{"shares": 5}', '{"shares": [1, {"id": "x"}, {"id": "y", "camera": "f", "hash": "zz", '
-                 '"created": 1}]}'):
-        path.write_text(text)
-        assert shares.Shares(str(path)).items == [], text
+def test_a_broken_store_cannot_grant_a_link(tmp_path):
+    path = tmp_path / "access.sqlite3"
+    access_store.initialize(path)
+    path.write_text("invalid SQLite file")
+    with pytest.raises(access_store.Unavailable):
+        shares.Shares(str(path)).find("A" * 43)
 
 
 def test_the_limit_of_links(store):
@@ -599,3 +603,52 @@ def test_the_link_via_the_cloud_uses_the_home_address(monkeypatch):
 def test_lan_ip_is_an_address_or_empty():
     ip = app.lan_ip()
     assert ip == "" or (not ip.startswith("127.") and ip.count(".") == 3)
+
+
+def test_playback_scope_and_revocation(server, cookies, store, monkeypatch):
+    """[SPEC-005 AC-3] A second viewer cannot extend the first viewer's stream."""
+    import live_leases
+    calls = []
+
+    def control(url, lease, method):
+        calls.append((lease, method))
+        return 204
+
+    monkeypatch.setattr(live_leases, "control", control)
+    monkeypatch.setattr(live_leases, "offer", lambda *args: (b"v=0\r\n", "a" * 64))
+    link, token = store.create("front", "Door", 1)
+    path = "/s/" + token + "/webrtc"
+    status, headers, _ = request(server, "POST", path, "v=0")
+    assert status == 201 and "X-Zorcam-Lease" not in headers
+    renew = {"X-Zorcam-Playback": headers["X-Zorcam-Playback"], "X-Zorcam-Action": "renew"}
+    assert renew["X-Zorcam-Playback"] != "a" * 64
+    assert request(server, "POST", path, headers=renew)[0] == 204
+    direct = "/live/webrtc?cam=front"
+    assert request(server, "POST", direct, cookie=cookies["bob"], headers=renew)[0] == 404
+    assert request(server, "POST", direct, headers=renew)[0] == 401
+    assert request(server, "POST", path, headers={**renew, "Sec-Fetch-Site": "cross-site"})[0] == 403
+    assert store.delete(link["id"], "front")
+    assert request(server, "POST", path, headers=renew)[0] == 404
+    assert calls == [("a" * 64, "PATCH")]
+
+
+def test_regrant_cannot_renew_old_peer(server, cookies, monkeypatch):
+    """[SPEC-005 AC-3] Revoking and re-granting between renewals rotates this camera only."""
+    import live_leases
+    calls = []
+    monkeypatch.setattr(live_leases, "offer", lambda *args: (b"v=0\r\n", "a" * 64))
+    monkeypatch.setattr(live_leases, "control", lambda url, lease, method: calls.append(method) or 204)
+    member = cookies["bob"]
+    path = "/live/webrtc?cam=front"
+    previous = zorcam_users.cameras_of("bob")
+    status, headers, _ = request(server, "POST", path, "v=0", cookie=member)
+    assert status == 201
+    renew = {"X-Zorcam-Playback": headers["X-Zorcam-Playback"], "X-Zorcam-Action": "renew"}
+    assert request(server, "POST", path, cookie=member, headers=renew)[0] == 204
+    try:
+        zorcam_users.set_cameras("bob", previous - {"front"})
+    finally:
+        zorcam_users.set_cameras("bob", previous)
+    assert request(server, "POST", path, cookie=member, headers=renew)[0] == 404
+    assert calls == ["PATCH"]
+    assert request(server, "POST", path, "v=0", cookie=member)[0] == 201

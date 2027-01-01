@@ -10,6 +10,8 @@ api:
   # localhost only: go2rtc does not check authorization for local requests,
   # so its API stays closed; signaling goes through the gallery (port 80) with its login
   listen: "127.0.0.1:1984"
+  # The gallery manages individual viewers. Stock go2rtc has no such endpoint and falls back to HLS.
+  allow_paths: ["/api/streams", "/api/zorcam/whep"]
 
 webrtc:
   listen: ":8555"  # WebRTC media to the browser (TCP and UDP); forwarded to the Pi on the router

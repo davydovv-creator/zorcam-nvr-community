@@ -6,6 +6,16 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 import push
+import pytest
+import zorcam_users
+
+
+@pytest.fixture(autouse=True)
+def clean_push_store(tmp_path, monkeypatch):
+    monkeypatch.setattr(zorcam_users, 'USERS_FILE', str(tmp_path / 'access.sqlite3'))
+    zorcam_users.initialize()
+    for name in ('u', 'bob'):
+        zorcam_users.set_user(name, 'viewer', 'test-password')
 
 
 def test_encrypt_decrypts_like_a_browser():
@@ -36,7 +46,6 @@ def test_b64url_roundtrip():
 
 def test_send_all_uses_the_language_of_each_subscription(tmp_path, monkeypatch):
     monkeypatch.setattr(push, "VAPID_KEY_FILE", str(tmp_path / "vapid.pem"))
-    monkeypatch.setattr(push, "SUBSCRIPTIONS_FILE", str(tmp_path / "subs.json"))
     service = push.PushService()
     key = push.b64url(push._raw_public(ec.generate_private_key(ec.SECP256R1())))
     for n, lang in ((1, "en"), (2, "ru"), (3, "")):
@@ -47,7 +56,7 @@ def test_send_all_uses_the_language_of_each_subscription(tmp_path, monkeypatch):
     assert service.send_all(lambda sub: {"title": sub.get("lang") or "legacy"}) == (3, 3)  # (delivered, targets)
     assert sent == {"https://web.push.apple.com/1": {"title": "en"}, "https://web.push.apple.com/2": {"title": "ru"},
                     "https://web.push.apple.com/3": {"title": "legacy"}}
-    assert service.send_all({"title": "x"}, users={"someone else"}) == (0, 0)
+    assert service.send_all({"title": "x"}, user_ids={"someone else"}) == (0, 0)
 
 
 def test_a_subscription_of_another_key_is_dropped(tmp_path, monkeypatch):
@@ -72,12 +81,12 @@ def test_a_subscription_of_another_key_is_dropped(tmp_path, monkeypatch):
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     monkeypatch.setattr(push, "allowed_endpoint", lambda endpoint: True)  # the fake service is on localhost
     monkeypatch.setattr(push, "VAPID_KEY_FILE", str(tmp_path / "vapid.pem"))
-    monkeypatch.setattr(push, "SUBSCRIPTIONS_FILE", str(tmp_path / "subs.json"))
     service = push.PushService()
     key = push.b64url(push._raw_public(ec.generate_private_key(ec.SECP256R1())))
     base = f"http://127.0.0.1:{srv.server_address[1]}"
     for path in ("/old", "/other"):  # http only in this test: add() takes https endpoints
-        service.subscriptions[base + path] = {"keys": {"p256dh": key, "auth": "AAAAAAAAAAAAAAAAAAAAAA"}, "label": path}
+        assert service.add({"endpoint": base + path, "keys": {"p256dh": key, "auth": "AAAAAAAAAAAAAAAAAAAAAA"}},
+                           label=path, user="u")
     logged = []
     assert service.send_all({"title": "x"}, log=logged.append) == (0, 2)
     srv.shutdown()
@@ -88,21 +97,20 @@ def test_a_subscription_of_another_key_is_dropped(tmp_path, monkeypatch):
 
 def test_subscribing_again_writes_only_changes(tmp_path, monkeypatch):
     """The app subscribes again on every page open: an unchanged subscription is not written to the SD card again;
-    a change (the language picked on the device) is, and the subscription keeps its creation time."""
+    a change (the language picked on the device) is persisted."""
     monkeypatch.setattr(push, "VAPID_KEY_FILE", str(tmp_path / "vapid.pem"))
-    monkeypatch.setattr(push, "SUBSCRIPTIONS_FILE", str(tmp_path / "subs.json"))
     service = push.PushService()
-    saves = []
-    real_save = service._save
-    monkeypatch.setattr(service, "_save", lambda: (saves.append(1), real_save()))
     key = push.b64url(push._raw_public(ec.generate_private_key(ec.SECP256R1())))
     sub = {"endpoint": "https://web.push.apple.com/1", "keys": {"p256dh": key, "auth": "AAAAAAAAAAAAAAAAAAAAAA"}}
-    assert service.add(sub, "iPhone", "bob", "en") and len(saves) == 1
-    created = service.subscriptions[sub["endpoint"]]["created"]
-    assert service.add(sub, "iPhone", "bob", "en") and len(saves) == 1
-    monkeypatch.setattr(push.time, "time", lambda: created + 100)
-    assert service.add(sub, "iPhone", "bob", "en", "ru") and len(saves) == 2
-    assert service.subscriptions[sub["endpoint"]]["pick"] == "ru" and service.subscriptions[sub["endpoint"]]["created"] == created
+    assert service.add(sub, "iPhone", "bob", "en")
+    with zorcam_users.database(write=True) as db:
+        db.execute("CREATE TRIGGER reject_update BEFORE UPDATE ON push_subscriptions "
+                   "BEGIN SELECT RAISE(FAIL, 'unexpected update'); END")
+    assert service.add(sub, "iPhone", "bob", "en")
+    with zorcam_users.database(write=True) as db:
+        db.execute("DROP TRIGGER reject_update")
+    assert service.add(sub, "iPhone", "bob", "en", "ru")
+    assert service.subscriptions[sub["endpoint"]]["pick"] == "ru"
 
 
 def test_only_known_push_services_are_accepted():
@@ -122,16 +130,17 @@ def test_only_known_push_services_are_accepted():
 
 def test_a_subscription_for_another_host_is_refused_and_never_sent(tmp_path, monkeypatch):
     monkeypatch.setattr(push, "VAPID_KEY_FILE", str(tmp_path / "vapid.pem"))
-    monkeypatch.setattr(push, "SUBSCRIPTIONS_FILE", str(tmp_path / "subs.json"))
     key = push.b64url(push._raw_public(ec.generate_private_key(ec.SECP256R1())))
     keys = {"p256dh": key, "auth": "AAAAAAAAAAAAAAAAAAAAAA"}
     service = push.PushService()
     assert not service.add({"endpoint": "https://192.168.1.10/x", "keys": keys})
     assert not service.subscriptions
     good = "https://fcm.googleapis.com/fcm/send/a"
-    service.subscriptions[good] = {"keys": keys}
+    assert service.add({"endpoint": good, "keys": keys}, user="u")
     # slipped in anyway: not sent, removed at the first send
-    service.subscriptions["https://evil.example/x"] = {"keys": keys, "label": "x"}
+    with zorcam_users.database(write=True) as db:
+        db.execute("INSERT INTO push_subscriptions VALUES (?,?,?,?,?,?,?)",
+                   ("https://evil.example/x", zorcam_users.user_id("u"), key, keys["auth"], "x", "en", None))
     sent, logged = [], []
     monkeypatch.setattr(service, "send_one", lambda *a, **k: (sent.append(a), (201, ""))[1])
     assert service.send_all({"title": "x"}, log=logged.append) == (1, 2)

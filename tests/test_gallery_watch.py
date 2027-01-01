@@ -19,11 +19,9 @@ def incident_dir(tmp_path, monkeypatch):
 
 @pytest.fixture
 def local(monkeypatch, tmp_path):
-    monkeypatch.setattr(app, "SESSIONS", {})
-    monkeypatch.setattr(app, "SESSIONS_FILE", str(tmp_path / "sessions.json"))
-    monkeypatch.setattr(app.zorcam_users, "USERS_FILE", str(tmp_path / "users.json"))
+    monkeypatch.setattr(app.zorcam_users, "USERS_FILE", str(tmp_path / "access.sqlite3"))
+    app.zorcam_users.initialize()
     monkeypatch.setattr(app, "DEBUG", False)
-    monkeypatch.setattr(app, "_sessions_lock", threading.Lock())
     with app.Server(("127.0.0.1", 0), app.Handler) as server:
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
         thread.start()
@@ -51,7 +49,8 @@ def test_login_probe_handles_first_install_and_full_listener(local, monkeypatch,
     for _ in range(local.max_connections):
         assert local.slots.acquire(blocking=False)
     assert watch.probe(local.server_port, app.SESSION_COOKIE)
-    assert not app.SESSIONS and not (tmp_path / "sessions.json").exists()
+    with app.zorcam_users.database() as db:
+        assert db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
 
 
 @pytest.mark.parametrize("blocked", ["sessions", "users"])
@@ -74,7 +73,7 @@ def test_blocked_login_suppresses_heartbeat_even_while_healthz_works(local, monk
         warning.set()
 
     if blocked == "sessions":
-        app._sessions_lock.acquire()
+        monkeypatch.setattr(app, "session_details", lambda *args: delayed() or None)
     else:
         monkeypatch.setattr(app, "setup_needed", delayed)
     monitor = watch.Watchdog([local.activity], probe, messages.append, report)
@@ -87,41 +86,43 @@ def test_blocked_login_suppresses_heartbeat_even_while_healthz_works(local, monk
         assert messages == [] and calls == [1]
         assert tick.is_alive()
     finally:
-        if blocked == "sessions":
-            app._sessions_lock.release()
         release.set()
         tick.join(4)
     assert not tick.is_alive()
     assert messages == ["WATCHDOG=1"] and calls == [1]
     assert "recovered" in logs[-1]
-    assert not app.SESSIONS
+    with app.zorcam_users.database() as db:
+        assert db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
 
 
-def test_slow_role_lookup_does_not_block_another_user_or_restore_a_revoked_session(local, monkeypatch):
+def test_concurrent_session_fetch_does_not_restore_removed_user(local, monkeypatch):
+    app.zorcam_users.set_user("alice", "viewer", "alice-password")
+    app.zorcam_users.set_user("bob", "viewer", "bob-password")
     alice = app.create_session("alice")
     bob = app.create_session("bob")
     started, release = threading.Event(), threading.Event()
+    real = app.zorcam_users._read_session
     results = []
 
-    def read_role(user):
-        if user == "alice":
+    def delayed(db, key, now, origin):
+        if key == app._token_key(alice) and not started.is_set():
             started.set()
             assert release.wait(5)
-        return "viewer"
+        return real(db, key, now, origin)
 
-    monkeypatch.setattr(app.zorcam_users, "role_of", read_role)
+    monkeypatch.setattr(app.zorcam_users, "_read_session", delayed)
     reader = threading.Thread(target=lambda: results.append(app.check_session(alice)), daemon=True)
     reader.start()
     try:
         assert started.wait(2)
-        assert app._sessions_lock.acquire(timeout=0.5)
-        app._sessions_lock.release()
         assert app.check_session(bob) == ("bob", "viewer", False)
-        app.drop_session(alice)
+        assert app.zorcam_users.delete_user("alice")
     finally:
         release.set()
         reader.join(3)
-    assert results == [(None, None, False)]
+    assert app.check_session(alice) == (None, None, False)
+    # The request in flight may have acquired its read snapshot before the deletion.
+    assert len(results) == 1
 
 
 def test_no_heartbeat_on_probe_errors_and_no_repeat_logging():
@@ -226,12 +227,20 @@ def test_bad_health_blocks_heartbeat_even_when_login_works(local, monkeypatch):
     assert not watch.probe(local.server_port, app.SESSION_COOKIE)
 
 
-def test_successful_watchdog_probes_do_not_fill_debug_journal(local, monkeypatch, capsys):
+def test_successful_watchdog_probes_do_not_fill_debug_journal(local, monkeypatch):
     monkeypatch.setattr(app, "DEBUG", True)
+    logged = threading.Event()
+    lines = []
+
+    def collect(line):
+        lines.append(line)
+        logged.set()
+
+    monkeypatch.setattr(app, "log", collect)
     assert watch.probe(local.server_port, app.SESSION_COOKIE)
-    assert "debug: GET" not in capsys.readouterr().out
     assert get(local, "/healthz") == (200, b"ok")
-    assert "debug: GET /healthz" in capsys.readouterr().out
+    assert logged.wait(2)
+    assert len(lines) == 1 and "debug: GET /healthz" in lines[0]
 
 
 def test_incident_survives_restart_is_bounded_and_optional(tmp_path, monkeypatch):
@@ -254,3 +263,12 @@ def test_incident_survives_restart_is_bounded_and_optional(tmp_path, monkeypatch
     monitor.tick()
     monitor.tick()
     assert signals == ["WATCHDOG=1"]
+
+
+def test_loss_of_store_does_not_open_setup_or_stop_http_service(local, tmp_path):
+    """[SPEC-004 AC-1] A configured device stays closed when its database is missing."""
+    app.zorcam_users.set_user("admin", "admin", "fixture-password")
+    (tmp_path / "access.sqlite3").unlink()
+    assert get(local, "/healthz") == (200, b"ok")
+    for path in ("/", "/login", "/setup", "/setup/users"):
+        assert get(local, path)[0] == 503

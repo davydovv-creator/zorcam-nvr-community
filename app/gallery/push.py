@@ -7,11 +7,12 @@ import json
 import os
 import re
 import struct
-import threading
 import time
 import urllib.error
 import urllib.request
 from urllib.parse import urlparse
+
+import zorcam_users
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -21,7 +22,6 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 CONFIG_DIR = os.path.join(os.environ.get("ZORCAM_STATE_DIR", "/var/lib/zorcam-nvr"), "config")
 VAPID_KEY_FILE = os.path.join(CONFIG_DIR, "vapid_private.pem")
-SUBSCRIPTIONS_FILE = os.path.join(CONFIG_DIR, "push_subscriptions.json")
 # контакт владельца для push-сервисов (Apple требует mailto: или https:)
 VAPID_SUBJECT = os.environ.get("ZORCAM_PUSH_SUBJECT", "mailto:zorcamnvr@yandex.ru")
 GONE_REASONS = {"VapidPkHashMismatch", "BadDeviceToken", "Unregistered", "ExpiredSubscription"}
@@ -101,10 +101,8 @@ def encrypt(payload, p256dh, auth):
 
 class PushService:
     def __init__(self):
-        self.lock = threading.Lock()
         self.key = self._load_or_create_key()
         self.public_key = b64url(_raw_public(self.key))
-        self.subscriptions = self._load_subscriptions()
 
     # ---------------------------------------------------------------- хранение
     def _load_or_create_key(self):
@@ -119,47 +117,62 @@ class PushService:
             _write_private(VAPID_KEY_FILE, pem)
             return key
 
-    def _load_subscriptions(self):
-        try:
-            with open(SUBSCRIPTIONS_FILE) as f:
-                data = json.load(f)
-            return {k: v for k, v in data.items() if isinstance(v, dict)}
-        except (OSError, ValueError):
-            return {}
+    @staticmethod
+    def _subscription(row):
+        return {"user": row["name"], "user_id": row["user_id"], "label": row["label"],
+                "lang": row["lang"], "pick": row["pick"], "keys": {"p256dh": row["p256dh"], "auth": row["auth"]}}
 
-    def _save(self):
-        # вызывается под self.lock
-        _write_private(SUBSCRIPTIONS_FILE, json.dumps(self.subscriptions).encode())
+    @property
+    def subscriptions(self):
+        with zorcam_users.database() as db:
+            return {row["endpoint"]: self._subscription(row) for row in db.execute(
+                "SELECT s.*,u.name FROM push_subscriptions s JOIN users u ON u.id=s.user_id")}
 
-    def add(self, sub, label="", user="", lang="", pick=None):
-        """sub — PushSubscription.toJSON() из браузера; lang — язык устройства (en, ru), pick — выбранный
-        на устройстве в «Настройках» (None — «авто»).
-        Возвращает False, если подписка некорректна."""
+    def add(self, sub, label="", user="", lang="", pick=None, *, user_id=None):
+        """Validate and attach the subscriptions of a signed-in browser."""
         try:
             endpoint = sub["endpoint"]
-            keys = {"p256dh": sub["keys"]["p256dh"], "auth": sub["keys"]["auth"]}
-            if not allowed_endpoint(endpoint) or len(b64url_decode(keys["p256dh"])) != 65:
+            p256dh, auth = sub["keys"]["p256dh"], sub["keys"]["auth"]
+            if not allowed_endpoint(endpoint) or len(b64url_decode(p256dh)) != 65 or len(b64url_decode(auth)) != 16:
                 return False
         except (KeyError, TypeError, ValueError, AttributeError):
             return False
-        entry = {"keys": keys, "label": label[:200], "user": user, "lang": lang, **({"pick": pick} if pick else {})}
-        with self.lock:
-            old = self.subscriptions.get(endpoint)
-            # приложение подписывается заново при каждом открытии страницы: без изменений — без записи на SD-карту
-            if old is not None and {k: v for k, v in old.items() if k != "created"} == entry:
-                return True
-            self.subscriptions[endpoint] = {**entry, "created": (old or {}).get("created", int(time.time()))}
-            self._save()
+        with zorcam_users.database(write=True) as db:
+            owner = db.execute("SELECT id FROM users WHERE name=? AND role IN ('admin','viewer') "
+                               "AND (? IS NULL OR id=?)", (user, user_id, user_id)).fetchone()
+            if owner is None:
+                return False
+            owner_id = owner["id"]
+            prior = db.execute("SELECT user_id,p256dh,auth FROM push_subscriptions WHERE endpoint=?",
+                               (endpoint,)).fetchone()
+            if prior and prior["user_id"] != owner_id and (prior["p256dh"], prior["auth"]) != (p256dh, auth):
+                return False
+            # Repeated subscription from the same browser with the same language does not write.
+            db.execute("INSERT INTO push_subscriptions VALUES (?,?,?,?,?,?,?) ON CONFLICT(endpoint) DO UPDATE SET "
+                       "user_id=excluded.user_id,p256dh=excluded.p256dh,auth=excluded.auth,label=excluded.label,"
+                       "lang=excluded.lang,pick=excluded.pick WHERE user_id!=excluded.user_id OR p256dh!=excluded.p256dh "
+                       "OR auth!=excluded.auth OR label!=excluded.label OR lang!=excluded.lang OR pick IS NOT excluded.pick",
+                       (endpoint, owner_id, p256dh, auth, label[:200], lang, pick))
         return True
 
-    def remove(self, endpoint):
-        with self.lock:
-            if self.subscriptions.pop(endpoint, None) is not None:
-                self._save()
+    def remove(self, endpoint, *, user_id=None, previous=None):
+        with zorcam_users.database(write=True) as db:
+            if previous is not None:
+                db.execute("DELETE FROM push_subscriptions WHERE endpoint=? AND user_id=? AND p256dh=? AND auth=?",
+                           (endpoint, previous["user_id"], previous["keys"]["p256dh"], previous["keys"]["auth"]))
+            else:
+                db.execute("DELETE FROM push_subscriptions WHERE endpoint=? AND (? IS NULL OR user_id=?)",
+                           (endpoint, user_id, user_id))
 
     def count(self):
-        with self.lock:
-            return len(self.subscriptions)
+        with zorcam_users.database() as db:
+            return db.execute("SELECT COUNT(*) FROM push_subscriptions").fetchone()[0]
+
+    def _current(self, endpoint, sub):
+        with zorcam_users.database() as db:
+            return bool(db.execute("SELECT 1 FROM push_subscriptions s JOIN users u ON u.id=s.user_id "
+                                   "WHERE s.endpoint=? AND u.id=? AND s.p256dh=? AND s.auth=? AND u.role!='liveviewer'",
+                                   (endpoint, sub["user_id"], sub["keys"]["p256dh"], sub["keys"]["auth"])).fetchone())
 
     # ---------------------------------------------------------------- отправка
     def _vapid_header(self, endpoint):
@@ -198,18 +211,19 @@ class PushService:
         except (urllib.error.URLError, OSError):
             return 0, ""
 
-    def send_all(self, message, log=print, only=None, users=None):
+    def send_all(self, message, log=print, only=None, user_ids=None):
         """Рассылает всем подпискам; only — только подписке с этим endpoint;
-        users — только подпискам этих пользователей (подписка без пользователя считается пользователем "").
+        user_ids — только подпискам с этими идентификаторами владельцев.
         message — dict или функция подписки (dict подписки -> dict), чтобы каждый получил текст на своём языке.
         Возвращает (сколько принял push-сервис, скольким подпискам отправляли)."""
-        with self.lock:
-            targets = [(e, s) for e, s in self.subscriptions.items()
-                       if (only is None or e == only) and (users is None or s.get("user", "") in users)]
+        targets = [(e, s) for e, s in self.subscriptions.items()
+                   if (only is None or e == only) and (user_ids is None or s["user_id"] in user_ids)]
         delivered = 0
         for endpoint, sub in targets:
+            if not self._current(endpoint, sub):
+                continue
             if not allowed_endpoint(endpoint):  # подписка из файла, куда её положили в обход add()
-                self.remove(endpoint)
+                self.remove(endpoint, previous=sub)
                 log(f"push: subscription for {urlparse(endpoint).hostname} removed: not a known push service")
                 continue
             body = message(sub) if callable(message) else message
@@ -217,7 +231,7 @@ class PushService:
             # 404/410 — подписка отозвана браузером; VapidPkHashMismatch — сделана с ключом другой установки
             # (новая SD-карта): Apple отказывает ей всегда, iPhone подписку уже снял — повторять незачем
             if status in (404, 410) or reason in GONE_REASONS:
-                self.remove(endpoint)
+                self.remove(endpoint, previous=sub)
                 log(f"push: subscription gone ({status}{' ' + reason if reason else ''}), removed: {sub.get('label', '')}")
             elif not 200 <= status < 300:
                 log(f"push: HTTP {status}{' ' + reason if reason else ''} from {urlparse(endpoint).netloc} "

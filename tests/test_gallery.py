@@ -25,6 +25,7 @@ from conftest import HOME
 from test_onvif import PTZ_SPACES
 
 import app  # noqa: E402  (after conftest: temporary HOME)
+from gallery_integrations import YANDEX_FAILURE_WINDOW, YANDEX_MAX_FAILURES
 from zorcam_i18n import Msg, t
 
 PASSWORDS = {"admin": "admin-pass", "bob": "viewer-pass", "guest": "live-pass"}
@@ -114,9 +115,13 @@ def login(port, user):
     return headers["Set-Cookie"].split(";")[0]
 
 
-@pytest.fixture(scope="module")
-def cookies(server):
-    return {user: login(server, user) for user in PASSWORDS}
+@pytest.fixture
+def cookies(server, login_cookies):
+    for user in ("admin", "bob", "guest"):
+        old = login_cookies.get(user)
+        if not old or not app.is_valid_session(old.split("=", 1)[1]):
+            login_cookies[user] = login(server, user)
+    return dict(login_cookies)
 
 
 def assets(server, body):
@@ -202,6 +207,32 @@ ROLES_ORDER = ["guest", "bob", "admin"]  # liveviewer, viewer, admin
 def test_access_by_role(server, cookies, path, expected):
     got = [request(server, "GET", path, cookie=cookies[u])[0] for u in ROLES_ORDER]
     assert got == expected, path
+
+
+@pytest.mark.parametrize("path", ("/config", "/onvif", "/camera/save", "/camera/delete", "/camera/enable",
+                                  "/camera/zones", "/mqtt/save", "/yandex/save", "/yandex/unlink"))
+def test_administration_post_checks_session_role_and_csrf(server, cookies, path):
+    """[SPEC-005 AC-1] All extracted administration routes run the common security checks first."""
+    assert request(server, "POST", path, "csrf=missing&id=missing")[0] == 302
+    for user in ("guest", "bob"):
+        data = urlencode({"csrf": csrf_of_session(cookies[user]), "id": "missing"})
+        assert request(server, "POST", path, data, cookie=cookies[user])[0] == 403
+    assert request(server, "POST", path, "csrf=invalid&id=missing", cookie=cookies["admin"])[0] == 403
+    data = urlencode({"csrf": csrf_of_session(cookies["admin"]), "id": "missing"})
+    assert request(server, "POST", path, data, cookie=cookies["admin"], headers={"Sec-Fetch-Site": "cross-site"})[0] == 403
+
+
+def test_camera_admin_requires_local_session_outside_tunnel(server, monkeypatch, cookies):
+    """[SPEC-005 AC-1] A claimed Cloud identity cannot enter extracted camera pages through the LAN port."""
+    def unexpected_verification(*args, **kwargs):
+        pytest.fail("The LAN port tried to verify a cloud identity")
+
+    monkeypatch.setattr(app.zorcam_cloud, "verify_identity", unexpected_verification)
+    header = {"X-Zorcam-Identity": "cloud"}
+    assert request(server, "GET", "/camera/front", headers=header)[0] == 302
+    assert request(server, "GET", "/camera/front", headers=header, cookie=cookies["bob"])[0] == 403
+    assert request(server, "GET", "/camera/front", headers=header, cookie=cookies["admin"])[0] == 200
+    assert request(server, "GET", "/camera/missing", headers=header, cookie=cookies["admin"])[0] == 404
 
 
 def test_camera_frame_is_the_newest_one_for_admin(server, cookies):
@@ -688,7 +719,7 @@ def test_camera_tabs_on_videos_and_frames(server, cookies):
 def test_watch_page_swipes_to_neighbour_clips(server, cookies):
     """Swiping on the player: left to the next (older) clip of the camera, right to the previous (newer) one,
     in the grid order; the newest has no newer one, the oldest no older one."""
-    videos = app.list_videos("front")
+    videos = app.ARCHIVE.list_videos("front")
     assert len(videos) == N_VIDEOS and videos == sorted(videos, reverse=True)
 
     def neighbours(name):
@@ -702,7 +733,7 @@ def test_watch_page_swipes_to_neighbour_clips(server, cookies):
 def test_clip_controls_hide_a_second_after_the_last_touch(server, cookies):
     """The clip page (and the window over the timelapse, same script) hides the system controls of the playing clip
     a second after the last touch; a tap brings them back, a pause keeps them."""
-    name = app.list_videos("front")[0]
+    name = app.ARCHIVE.list_videos("front")[0]
     js = assets(server, request(server, "GET", f"/watch/front/{name}", cookie=cookies["bob"])[2])
     for piece in ("var CONTROLS_HIDE_MS = 1000;", "if (!video.paused) video.controls = false;",
                   "root.querySelectorAll('video[controls]').forEach(autoHideControls);",
@@ -723,7 +754,7 @@ def test_live_controls_hide_a_second_after_the_last_touch(server, cookies):
 
 def test_video_thumbnail_url_changes_with_the_poster(server, cookies):
     """The browser keeps thumbnails for a day: a poster replaced by a placeholder gets a new thumbnail URL."""
-    name = app.list_videos("front")[0]
+    name = app.ARCHIVE.list_videos("front")[0]
     poster = os.path.join(app.BASE_DIR, app.cam_dirs("front")[1], name + ".jpg")
     old = os.stat(poster)
 
@@ -816,7 +847,7 @@ def test_motion_push_names_the_camera(server, monkeypatch):
     sent = []
     monkeypatch.setattr(app, "_last_push", {})
     monkeypatch.setattr(app.PUSH, "count", lambda: 1)
-    monkeypatch.setattr(app.PUSH, "send_all", lambda message, log, users=None: (sent.append(message), (1, 1))[1])
+    monkeypatch.setattr(app.PUSH, "send_all", lambda message, log, user_ids=None: (sent.append(message), (1, 1))[1])
     for cam in ("yard", "yard", "front", "nope"):  # the cooldown is per camera; an unknown camera is ignored
         body = json.dumps({"name": "20260926_120000_000", "camera": cam})
         assert request(server, "POST", "/internal/motion", body, headers=motion_headers())[0] == 200
@@ -828,7 +859,7 @@ def test_motion_push_opens_the_timelapse_at_the_moment(server, monkeypatch):
     sent = []
     monkeypatch.setattr(app, "_last_push", {})
     monkeypatch.setattr(app.PUSH, "count", lambda: 1)
-    monkeypatch.setattr(app.PUSH, "send_all", lambda message, log, users=None: (sent.append(message), (1, 1))[1])
+    monkeypatch.setattr(app.PUSH, "send_all", lambda message, log, user_ids=None: (sent.append(message), (1, 1))[1])
     body = json.dumps({"name": "20260926_120007_123", "camera": "front"})
     assert request(server, "POST", "/internal/motion", body, headers=motion_headers())[0] == 200
     time.sleep(0.3)
@@ -1008,7 +1039,7 @@ def test_push_language(monkeypatch):
 
 def test_health_events_follow_the_language_and_send_no_push(server, monkeypatch):
     sent = []
-    monkeypatch.setattr(app.PUSH, "send_all", lambda message, log, users=None: sent.append(message))
+    monkeypatch.setattr(app.PUSH, "send_all", lambda message, log, user_ids=None: sent.append(message))
     health = app.Health()
     health.evaluate({"disk": (False, app.Msg("health.free", free=lambda lang: app.fmt_bytes(10 * 1048576, lang))),
                      "frames:yard": (False, app.Msg("health.no_frames_yet"))})
@@ -1796,7 +1827,8 @@ def test_zones_leave_cameras_json_alone_and_go_with_the_camera(server, cookies, 
 @pytest.fixture
 def fresh_install(tmp_path, monkeypatch):
     """No users (a fresh installation) and no cameras."""
-    monkeypatch.setattr(zorcam_users, "USERS_FILE", str(tmp_path / "users.json"))
+    monkeypatch.setattr(zorcam_users, "USERS_FILE", str(tmp_path / "access.sqlite3"))
+    zorcam_users.initialize()
     monkeypatch.setattr(zorcam_config, "CAMERAS_FILE", str(tmp_path / "cameras.json"))
 
 
@@ -1951,12 +1983,15 @@ def test_webrtc_signalling_adds_the_candidate(server, tunnel, cookies, monkeypat
     from the home network or through the cloud, it stays as go2rtc made it."""
     import http.server
     import threading
+    from test_cloud import identity, pair_locally
+    import zorcam_cloud
 
     class Go2rtc(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
             self.rfile.read(int(self.headers["Content-Length"]))
             body = ANSWER.encode()
             self.send_response(201)
+            self.send_header("X-Zorcam-Lease", "a" * 64)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -1965,7 +2000,7 @@ def test_webrtc_signalling_adds_the_candidate(server, tunnel, cookies, monkeypat
             pass
     fake = http.server.HTTPServer(("127.0.0.1", 0), Go2rtc)
     threading.Thread(target=fake.serve_forever, daemon=True).start()
-    monkeypatch.setattr(app, "GO2RTC_WEBRTC_URL", f"http://127.0.0.1:{fake.server_address[1]}/api/webrtc?src=")
+    monkeypatch.setattr(app, "GO2RTC_WEBRTC_URL", f"http://127.0.0.1:{fake.server_address[1]}/api/zorcam/whep")
     try:
         def offer(host, port=server, **extra):
             return request(port, "POST", "/live/webrtc?cam=front", "v=0", cookie=cookies["bob"],
@@ -1974,10 +2009,13 @@ def test_webrtc_signalling_adds_the_candidate(server, tunnel, cookies, monkeypat
         assert status == 201 and body.count(" 93.184.216.34 8555 typ host") == 4  # udp and tcp, both sections
         assert offer("192.168.1.10")[2] == ANSWER
         # through the cloud tunnel: <id>.devices.zorcam.ru leads to the cloud server, it has no port 8555
-        assert offer("localhost", tunnel, **{"X-Forwarded-Host": "93.184.216.34", "X-Zorcam-Identity": "x"})[2] == ANSWER
+        pair_locally()
+        signed = identity("dev1234567", "bob")
+        assert offer("localhost", tunnel, **{"X-Forwarded-Host": "93.184.216.34", "X-Zorcam-Identity": signed})[2] == ANSWER
         # at home the header is nothing: the page address is a candidate as usual
         assert offer("localhost", **{"X-Forwarded-Host": "93.184.216.34", "X-Zorcam-Identity": "x"})[2] != ANSWER
     finally:
+        zorcam_cloud.remove()
         fake.shutdown()
         fake.server_close()
 
@@ -1987,6 +2025,8 @@ def test_webrtc_answer_gets_the_stun_address(server, tunnel, cookies, monkeypatc
     address is added too when it is public and different, a domain resolving to a private IP (KeenDNS at home) is not."""
     import http.server
     import threading
+    from test_cloud import identity, pair_locally
+    import zorcam_cloud
     import stun
 
     class Go2rtc(http.server.BaseHTTPRequestHandler):
@@ -1994,6 +2034,7 @@ def test_webrtc_answer_gets_the_stun_address(server, tunnel, cookies, monkeypatc
             self.rfile.read(int(self.headers["Content-Length"]))
             body = ANSWER.encode()
             self.send_response(201)
+            self.send_header("X-Zorcam-Lease", "a" * 64)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -2002,7 +2043,7 @@ def test_webrtc_answer_gets_the_stun_address(server, tunnel, cookies, monkeypatc
             pass
     fake = http.server.HTTPServer(("127.0.0.1", 0), Go2rtc)
     threading.Thread(target=fake.serve_forever, daemon=True).start()
-    monkeypatch.setattr(app, "GO2RTC_WEBRTC_URL", f"http://127.0.0.1:{fake.server_address[1]}/api/webrtc?src=")
+    monkeypatch.setattr(app, "GO2RTC_WEBRTC_URL", f"http://127.0.0.1:{fake.server_address[1]}/api/zorcam/whep")
     monkeypatch.setitem(stun._state, "ip", "93.184.216.34")
     monkeypatch.setattr(stun, "_cloud_hosts", [])
     monkeypatch.setattr(app, "host_ip", lambda host: {"home.keenetic.link": "192.168.1.1",
@@ -2019,12 +2060,15 @@ def test_webrtc_answer_gets_the_stun_address(server, tunnel, cookies, monkeypatc
         assert body.count(" 93.184.216.34 8555 typ host") == 4 and body.count(" 151.101.1.1 8555 typ host") == 4
         assert offer("93.184.216.34")[2].count(" 93.184.216.34 8555 typ host") == 4  # no duplicates
         ice = json.dumps([{"urls": ["turn:turn.example.org:3480"], "username": "u", "credential": "c"}])
-        through_cloud = offer("localhost", tunnel, **{"X-Zorcam-Identity": "x", "X-Zorcam-Ice": ice})[2]
+        pair_locally()
+        signed = identity("dev1234567", "bob")
+        through_cloud = offer("localhost", tunnel, **{"X-Zorcam-Identity": signed, "X-Zorcam-Ice": ice})[2]
         assert through_cloud.count(" 93.184.216.34 8555 typ host") == 4
         assert ("turn.example.org", 3480) in stun.servers()
         monkeypatch.setitem(stun._state, "ip", None)
         assert offer("192.168.1.10")[2] == ANSWER  # not determined: as go2rtc made it
     finally:
+        zorcam_cloud.remove()
         fake.shutdown()
         fake.server_close()
 
@@ -2110,7 +2154,7 @@ def test_motion_notifications_toggle_per_camera(server, cookies, restore_cameras
     sent = []
     monkeypatch.setattr(app, "_last_push", {})
     monkeypatch.setattr(app.PUSH, "count", lambda: 1)
-    monkeypatch.setattr(app.PUSH, "send_all", lambda message, log, users=None: (sent.append(message), (1, 1))[1])
+    monkeypatch.setattr(app.PUSH, "send_all", lambda message, log, user_ids=None: (sent.append(message), (1, 1))[1])
     logged = []
     monkeypatch.setattr(app, "log", logged.append)
     for cam in ("quiet", "front", "front"):
@@ -2183,14 +2227,14 @@ def test_clips_being_encoded_are_listed_only_as_pending(recordings):
     """A clip still being recorded or encoded (poster only) is not a playable video (swipes, watch page),
     but the grid lists it as pending."""
     _raw, vids = recordings["front"]
-    listed = app.list_videos("front")
+    listed = app.ARCHIVE.list_videos("front")
     (vids / "20990101_000000_000.jpg").write_bytes(b"p")  # poster written, the video still encoding
     (vids / "20990101_000000_000.mp4.part").write_bytes(b"v")
-    assert app.list_videos("front") == listed and listed == sorted(listed, reverse=True) and len(listed) == 4
-    assert app.list_videos("front", pending=True) == [("20990101_000000_000", "pending")] + [(n, "ready") for n in listed]
+    assert app.ARCHIVE.list_videos("front") == listed and listed == sorted(listed, reverse=True) and len(listed) == 4
+    assert app.ARCHIVE.list_videos("front", pending=True) == [("20990101_000000_000", "pending")] + [(n, "ready") for n in listed]
     (vids / "20990101_000000_000.failed").write_bytes(b"")  # not saved: no video, the poster has the text
-    assert app.list_videos("front", pending=True)[0] == ("20990101_000000_000", "failed")
-    assert app.list_videos("front") == listed
+    assert app.ARCHIVE.list_videos("front", pending=True)[0] == ("20990101_000000_000", "failed")
+    assert app.ARCHIVE.list_videos("front") == listed
 
 
 def test_videos_grid_shows_the_poster_until_the_clip_is_ready(server, cookies):
@@ -2228,7 +2272,7 @@ def test_video_meta_is_checked_before_it_reaches_the_page(tmp_path, monkeypatch)
     monkeypatch.setattr(app, "BASE_DIR", str(tmp_path))
     vids = tmp_path / "front_videos"
     vids.mkdir()
-    meta = lambda name: app.video_meta("front_videos", name)  # noqa: E731
+    meta = lambda name: app.ARCHIVE.video_meta("front_videos", name)  # noqa: E731
     assert meta("none") is None
     for name, data in (("junk", "not json"), ("list", "[1]"), ("empty", {"box": None, "motion_at": None}),
                        ("range", {"box": [0.1, 0.1, 1.5, 0.5], "motion_at": -1}),
@@ -2514,7 +2558,7 @@ def test_low_disk_cleans_up_without_push(monkeypatch):
     mb = 1048576
     limit = app.CFG.get("health", "min_free_disk_mb")
     calls, pushes = [], []
-    monkeypatch.setattr(app.PUSH, "send_all", lambda message, log, users=None: pushes.append(message))
+    monkeypatch.setattr(app.PUSH, "send_all", lambda message, log, user_ids=None: pushes.append(message))
     monkeypatch.setattr(app.shutil, "disk_usage", lambda path: types.SimpleNamespace(free=(limit - 100) * mb))
     monkeypatch.setattr(app, "free_disk", lambda base, need: calls.append(need) or (42, need))
     health = app.Health()
@@ -2552,13 +2596,13 @@ def test_onvif_search_fills_the_camera_form(server, cookies, restore_cameras, mo
     assert t("en", "onvif.found", main="1920×1080", sub="640×360") in body
     token = re.search(r'name="onvif" value="([^"]+)"', body).group(1)
     cam_id = re.search(r'name="id" value="([^"]+)"', body).group(1)
-    assert cam_id == "cam1" and app.onvif_password(token) == "secret"
+    assert cam_id == "cam1" and app.CAMERA_ADMIN.onvif_password(token) == "secret"
     save = {"csrf": csrf_of(body, "/camera/save"), "edit": "", "setup": "", "onvif": token, "id": cam_id,
             "name": "Hall cam", "rtsp_url": "rtsp://127.0.0.1:554/stream1", "rtsp_sub_url": "", "rtsp_user": "admin",
             "password": "", "force": "1"}
     assert request(server, "POST", "/camera/save", urlencode(save), cookie=cookies["admin"])[0] == 303
     assert app.camera(cam_id)["rtsp_url"] == "rtsp://127.0.0.1:554/stream1"
-    assert zorcam_config.camera_password(cam_id) == "secret" and app.onvif_password(token) == ""
+    assert zorcam_config.camera_password(cam_id) == "secret" and app.CAMERA_ADMIN.onvif_password(token) == ""
     form["xaddr"] = "http://8.8.8.8/onvif/device_service"  # only the home network
     assert request(server, "POST", "/onvif", urlencode(dict(form, password="x")), cookie=cookies["admin"])[0] == 400
 
@@ -2608,7 +2652,7 @@ def paired_cloud():
     import zorcam_cloud
     with zorcam_cloud.locked():
         zorcam_cloud.save({"server": "https://cloud.zorcam.test", "device_id": "dev1234567", "paired": True,
-                           "url": CLOUD_URL})
+                           "url": CLOUD_URL, "local_user_version": 2, "access_generation": zorcam_users.generation()})
     try:
         yield
     finally:
@@ -2628,7 +2672,7 @@ def yandex_skill(yandex_cloud):
     before = copy.deepcopy(ya.data)
     ya.save_settings("skill-1", "s3cret", "oauth-tok")
     app.FAILED_ATTEMPTS.clear()
-    del app.YANDEX_FAILURES[:]
+    del app.INTEGRATIONS.yandex_failures[:]
     try:
         yield ya
     finally:
@@ -2636,7 +2680,7 @@ def yandex_skill(yandex_cloud):
             ya.data = before
             ya._save()
         app.FAILED_ATTEMPTS.clear()
-        del app.YANDEX_FAILURES[:]
+        del app.INTEGRATIONS.yandex_failures[:]
 
 
 def test_yandex_smart_home_link_devices_and_motion(server, tunnel, cookies, tmp_path, yandex_skill):
@@ -2738,8 +2782,9 @@ def test_yandex_smart_home_link_devices_and_motion(server, tunnel, cookies, tmp_
         for _ in range(2):
             assert request(server, "POST", "/internal/motion", _json.dumps({"camera": "front", "name": "x"}),
                            headers=motion_headers())[0] == 200
-        assert state("front") == "detected" and ya.outbox.qsize() == 1
-        ya.send(*ya.outbox.get_nowait())
+        event = ya.outbox.get(timeout=2)
+        assert state("front") == "detected" and ya.outbox.empty()
+        ya.send(*event)
         path, auth, sent = calls[-1]
         assert path == "/api/v1/skills/skill-1/callback/state" and auth == "OAuth oauth-tok"
         assert sent["payload"] == {"user_id": "admin", "devices": [{"id": "front", "properties": [
@@ -2859,7 +2904,7 @@ def test_yandex_addresses_do_not_answer_without_skill_keys(server, tunnel, yande
         assert request(tunnel, "HEAD", "/yandex/v1.0")[0] == 404
         assert request(tunnel, "GET", "/yandex/v1.0/user/devices", headers={"Authorization": "Bearer x"})[0] == 404
         assert request(tunnel, "POST", "/yandex/v1.0/user/unlink", "{}", headers=via)[0] == 404
-        assert not app.FAILED_ATTEMPTS and not app.YANDEX_FAILURES  # nothing was counted: nothing was checked
+        assert not app.FAILED_ATTEMPTS and not app.INTEGRATIONS.yandex_failures  # nothing was counted: nothing was checked
         ya.save_settings("skill-1")  # the secret is still missing
         assert not ya.configured() and request(tunnel, "HEAD", "/yandex/v1.0")[0] == 404
         ya.save_settings("skill-1", "s3cret")
@@ -2886,10 +2931,10 @@ def test_yandex_failures_are_limited_for_the_whole_device(server, tunnel, yandex
         def token(ip):
             return request(tunnel, "POST", "/yandex/token", urlencode({"client_id": "zorcam", "client_secret": "x"}),
                            headers={"X-Zorcam-Client-IP": ip})
-        half = app.YANDEX_MAX_FAILURES // 2
+        half = YANDEX_MAX_FAILURES // 2
         for i in range(half):
             assert auth(f"198.51.100.{i}", "wrong") == 401
-        for i in range(app.YANDEX_MAX_FAILURES - half):
+        for i in range(YANDEX_MAX_FAILURES - half):
             assert token(f"203.0.113.{i}")[0] == 401
         assert len([m for m in logged if "failed sign-ins" in m]) == 1
         # a new address, the real password: still refused
@@ -2898,7 +2943,7 @@ def test_yandex_failures_are_limited_for_the_whole_device(server, tunnel, yandex
         assert status == 429 and json.loads(body) == {"error": "slow_down"}
         assert len([m for m in logged if "failed sign-ins" in m]) == 1  # once per window
         # the window passes: answers again
-        app.YANDEX_FAILURES[:] = [t - app.YANDEX_FAILURE_WINDOW - 1 for t in app.YANDEX_FAILURES]
+        app.INTEGRATIONS.yandex_failures[:] = [t - YANDEX_FAILURE_WINDOW - 1 for t in app.INTEGRATIONS.yandex_failures]
         assert auth("192.0.2.77", "wrong") == 401
     finally:
         app.log = orig_log
@@ -3226,7 +3271,7 @@ def test_motion_marked_snapshots_work_like_plain_ones(server, cookies, tmp_path,
         (marked if i % 2 else plain).append(name + ("_m" if i % 2 else "") + ".jpg")
         (raw / (marked if i % 2 else plain)[-1]).write_bytes(data)
     names = sorted(plain + marked, reverse=True)
-    assert app.list_files("front", ".jpg") == names
+    assert app.ARCHIVE.list_files("front", ".jpg") == names
     for n in marked:
         assert app.parse_ts(n) == app.parse_ts(n.replace("_m", "")) and app.format_caption(n) != n
         assert app.card_caption(n).count("<span>") == 2
@@ -3412,13 +3457,13 @@ def test_timelapse_reply_lists_ready_videos_of_the_window(tmp_path, monkeypatch)
             (vids / (name + ext)).write_bytes(b"v")
     monkeypatch.setattr(app, "BASE_DIR", str(tmp_path))
     now = datetime(2026, 1, 1, 12, 30)
-    assert app.timelapse_videos("front", "today", now=now) == ["20260101_090000_000", "20260101_120000_000"]
-    assert app.timelapse_videos("front", "hour", now=now) == ["20260101_120000_000"]
-    assert app.timelapse_videos("front", None, day=date(2025, 12, 31)) == ["20251231_235900_000"]
-    app._timelapse_cache.clear()
-    reply = json.loads(app.timelapse_reply("front", None, day=date(2026, 1, 1)))
+    assert app.ARCHIVE.timelapse_videos("front", "today", now=now) == ["20260101_090000_000", "20260101_120000_000"]
+    assert app.ARCHIVE.timelapse_videos("front", "hour", now=now) == ["20260101_120000_000"]
+    assert app.ARCHIVE.timelapse_videos("front", None, day=date(2025, 12, 31)) == ["20251231_235900_000"]
+    app.ARCHIVE._cache.clear()
+    reply = json.loads(app.ARCHIVE.timelapse_reply("front", None, day=date(2026, 1, 1)))
     assert reply["videos"] == ["20260101_090000_000", "20260101_120000_000"] and isinstance(reply["clip"], int)
-    app._timelapse_cache.clear()
+    app.ARCHIVE._cache.clear()
 
 
 # ---------------------------------------------------------------- the Pi's time zone
@@ -4043,9 +4088,8 @@ def test_sign_in_counts_the_client_behind_a_trusted_proxy(server, fresh_limits, 
 @pytest.fixture
 def installer_password(server):
     """admin has the password the installer set (zorcam_users.py set admin admin --initial): the mark is on."""
-    users = zorcam_users.load()
-    users["admin"]["initial"] = True
-    zorcam_users.save(users)
+    with zorcam_users.database(write=True) as db:
+        db.execute("UPDATE users SET initial=1 WHERE name='admin'")
     yield
     zorcam_users.set_user("admin", "admin", PASSWORDS["admin"])  # the password of the other tests; clears the mark too
 
@@ -4111,12 +4155,12 @@ def test_after_the_password_a_device_without_cameras_goes_to_add_one(server, coo
     device that is set up already; with cameras they lead to the main page."""
     monkeypatch.setattr(zorcam_config, "CAMERAS_FILE", str(tmp_path / "cameras.json"))
     for path, fields in (("/setup/password/skip", {}), ("/setup/password", {"password": "newsecret", "repeat": "newsecret"})):
-        users = zorcam_users.load()
-        users["admin"]["initial"] = True
-        zorcam_users.save(users)
+        with zorcam_users.database(write=True) as db:
+            db.execute("UPDATE users SET initial=1 WHERE name='admin'")
         status, headers, _ = post_password(server, cookies["admin"], path, **fields)
         assert status == 303 and headers["Location"] == "/setup/cameras", path
         zorcam_users.set_user("admin", "admin", PASSWORDS["admin"])
+        cookies["admin"] = login(server, "admin")
         page = request(server, "GET", headers["Location"], cookie=cookies["admin"])[2]
         assert t("en", "setup.ready") in page and 'href="/camera/new?setup=1"' in page, path
         assert request(server, "GET", "/camera/new?setup=1", cookie=cookies["admin"])[0] == 200

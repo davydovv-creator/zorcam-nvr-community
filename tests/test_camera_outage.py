@@ -189,18 +189,20 @@ def test_unavailable_tmpfs_still_deduplicates_in_process(scene):
     assert scene.events(monitor) == [(RECOVERED, True), (OUTAGE, False)]
 
 
-def test_admin_subscriptions_get_localized_pushes_even_when_provider_is_offline(scene, monkeypatch):
+def test_admin_subscriptions_get_localized_pushes_even_when_provider_is_offline(scene, monkeypatch, tmp_path):
     first, second, _ = scene.statuses
     scene.statuses[first] = scene.statuses[second] = scene.stale
-    monkeypatch.setattr(app.zorcam_users, "load", lambda: {
-        "admin": {"role": "admin"}, "viewer": {"role": "viewer"}, "live": {"role": "liveviewer"},
-    })
+    monkeypatch.setattr(app.zorcam_users, "USERS_FILE", str(tmp_path / "access.sqlite3"))
+    app.zorcam_users.initialize()
+    ids = {role: app.zorcam_users.set_user(role, role, "fixture-password")
+           for role in ("admin", "viewer", "liveviewer")}
     service = object.__new__(app.webpush.PushService)
-    service.lock = threading.Lock()
-    service.subscriptions = {f"https://web.push.apple.com/{name}": {"keys": {}, **sub} for name, sub in {
-        "en": {"user": "admin", "lang": "en"}, "ru": {"user": "admin", "lang": "en", "pick": "ru"},
-        "viewer": {"user": "viewer"}, "live": {"user": "live"}, "gone": {"user": "deleted"}, "legacy": {},
-    }.items()}
+    with app.zorcam_users.database(write=True) as db:
+        db.executemany("INSERT INTO push_subscriptions VALUES (?,?,?,?,?,?,?)", (
+            (f"https://web.push.apple.com/{name}", ids[role], "fixture", "fixture", "", "en", pick)
+            for name, role, pick in (("en", "admin", None), ("ru", "admin", "ru"),
+                                     ("viewer", "viewer", None), ("live", "liveviewer", None))
+        ))
     sending, release, done = threading.Event(), threading.Event(), threading.Event()
     sent = []
 
@@ -234,7 +236,7 @@ def test_admin_subscriptions_get_localized_pushes_even_when_provider_is_offline(
 
 
 def test_queued_alert_does_not_send_without_a_current_admin(monkeypatch):
-    monkeypatch.setattr(app.zorcam_users, "load", lambda: {"admin": {"role": "viewer"}})
+    monkeypatch.setattr(app.zorcam_users, "user_id", lambda _: None)
     send_attempts = []
     monkeypatch.setattr(app, "PUSH", SimpleNamespace(send_all=lambda *args, **kwargs: send_attempts.append(args)))
     app.admin_health_push(app.Msg(OUTAGE), app.Msg(OUTAGE + "_body"))
@@ -249,11 +251,11 @@ def test_two_missing_clips_are_two_private_admin_alerts(scene, monkeypatch, tmp_
     monkeypatch.setattr(app.zorcam_config, "CLIP_ALERTS", str(alerts))
     monkeypatch.setattr(daemon, "CAMERA_ID", "private-camera")
     monkeypatch.setattr(daemon, "VIDEO_DIR", str(tmp_path / "missing"))
-    monkeypatch.setattr(app.zorcam_users, "load", lambda: {"admin": {"role": "admin"}, "guest": {"role": "viewer"}})
+    monkeypatch.setattr(app.zorcam_users, "user_id", lambda _: "u_fixture")
     sent, done = [], threading.Event()
 
-    def send(message, log, users):
-        assert users == {"admin"}
+    def send(message, log, user_ids):
+        assert user_ids == {"u_fixture"}
         sent.append([message({"lang": lang, "user": "admin"}) for lang in ("ru", "en")])
         if len(sent) == 2:
             done.set()

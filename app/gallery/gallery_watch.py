@@ -145,7 +145,7 @@ class Watchdog:
         self.log(f"gallery watchdog: {details}")
 
     def tick(self):
-        # One outstanding probe. A blocked users.json read must not accumulate threads.
+        # One outstanding probe. A blocked access-store read must not accumulate threads.
         ready = threading.Event()
 
         def run():

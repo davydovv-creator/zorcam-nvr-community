@@ -2,7 +2,7 @@
 """Zorcam settings: /var/lib/zorcam-nvr/config/zorcam.conf (INI format) and the camera list .../config/cameras.json.
 
 A shared module of the detector (zorcam-nvr-capture), the gallery (zorcam-nvr-gallery) and go2rtc; install.sh puts a copy
-next to each of them. Camera passwords live in secrets.env; gallery users in users.json (zorcam_users.py).
+next to each of them. Camera passwords live in secrets.env; gallery access in access.sqlite3.
 Cameras are added in the setup wizard and on the Settings page of the gallery.
 
     python3 zorcam_config.py                # current values, cameras and file errors

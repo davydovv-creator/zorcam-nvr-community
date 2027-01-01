@@ -19,6 +19,9 @@ for sub in ("common", "gallery", "capture", "storage"):
     sys.path.insert(0, os.path.join(SRC, sub))
 
 import zorcam_config  # noqa: E402
+import zorcam_users  # noqa: E402
+
+zorcam_users.initialize()
 
 # detector state files in the temporary folder too: on a Pi /dev/shm holds the real ones
 SHM = os.path.join(HOME, "shm")
@@ -30,6 +33,11 @@ import onvif  # noqa: E402
 import pytest  # noqa: E402
 
 REAL_LOCAL_HOST = onvif.local_host  # loopback is not a home-network camera; the fake cameras of the tests live there
+
+
+@pytest.fixture(scope="session")
+def login_cookies():
+    return {}
 
 
 @pytest.fixture(autouse=True)

@@ -179,3 +179,23 @@ def test_install_no_start_mode_starts_nothing():
         assert ok, f"install.sh line {i + 1} starts something outside the NO_START guard: {line.strip()}"
     # the early exit comes before the check of the services and the guards stay
     assert early_exit < index("step \"Verification\"")
+
+
+def test_failed_copy_cannot_report_success_through_install_condition():
+    """[SPEC-004 AC-7] An install failure inside a conditional exits before writing BUILD."""
+    import subprocess
+    from pathlib import Path
+
+    source = (Path(REPO) / "app" / "install.sh").read_text()
+    functions = source[source.index("copy() {"):source.index('step "Application files"')]
+    harness = """
+die() { echo "$*"; exit 91; }
+cmp() { return 1; }
+sudo() { if [ "$1" = cmp ]; then return 1; fi; return 73; }
+"""
+    for helper in ("copy", "sudo_copy"):
+        result = subprocess.run(["bash", "-c", harness + functions +
+                                 f'{helper} source target 644 && echo changed || true\necho built\n'],
+                                capture_output=True, text=True, check=False)
+        assert result.returncode == 91 and "could not install target" in result.stdout
+        assert "updated" not in result.stdout and "built" not in result.stdout
