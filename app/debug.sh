@@ -159,8 +159,8 @@ save() {
     } > "$dir/system.txt" 2>&1 || true
     systemctl --no-pager status "${SERVICES[@]}" zorcam-nvr-debug-monitor > "$dir/services.txt" 2>&1 || true
     journalctl --list-boots --no-pager > "$dir/boots.txt" 2>&1 || true
-    journalctl -b 0 --no-pager > "$dir/journal-this-boot.txt" 2>&1 || true
-    journalctl -b -1 --no-pager > "$dir/journal-previous-boot.txt" 2>&1 || true
+    journalctl -b 0 -o short-iso --no-pager > "$dir/journal-this-boot.txt" 2>&1 || true
+    journalctl -b -1 -o short-iso --no-pager > "$dir/journal-previous-boot.txt" 2>&1 || true
     journalctl -t zorcam-nvr-debug --since "-2 days" --no-pager > "$dir/monitor.txt" 2>&1 || true
     { sudo dmesg -T || true; } 2>&1 | cat > "$dir/dmesg.txt"
     # values without passwords; the settings belong to the zorcam-nvr user

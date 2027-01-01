@@ -61,7 +61,7 @@ except ImportError as e:
 
 DEBUG = os.environ.get("ZORCAM_DEBUG") == "1"  # app/debug.sh on
 CHILD_ENV = {k: v for k, v in os.environ.items() if k != "NOTIFY_SOCKET"}  # иначе systemctl шлёт свой статус в наш сокет
-VERSION = "0.5.6"  # номер релиза; меняется вместе с CHANGELOG.md и тегом X.Y.Z
+VERSION = "0.5.7"  # номер релиза; меняется вместе с CHANGELOG.md и тегом X.Y.Z
 
 
 def installed_build():
@@ -388,19 +388,21 @@ def motion_push(cam_id, body, at=None):
         + ("" if total else f" (none of users who can see the camera: {', '.join(sorted(users)) or '-'})"))
 
 
-def camera_outage_push(title, body):
+def admin_health_push(title, body):
     admin = zorcam_users.ADMIN
     if PUSH is None or zorcam_users.load().get(admin, {}).get("role") != "admin":
         return
 
+    tag = "clip-" + secrets.token_hex(8) if title.key == "health.clip_failed" else "camera-outage"
+
     def message(subscription):
         lang = push_lang(subscription)
-        return {"title": title.text(lang), "body": body.text(lang), "tag": "camera-outage",
+        return {"title": title.text(lang), "body": body.text(lang), "tag": tag,
                 "url": "/settings?tab=status"}
 
     delivered, total = PUSH.send_all(message, lambda _: None, users={admin})
     if delivered < total:
-        log(f"camera outage push: delivered to {delivered} of {total} subscriptions")
+        log(f"admin health push: delivered to {delivered} of {total} subscriptions")
 
 
 _cloud_sessions = {}  # пользователь галереи -> сессия входа через облако
@@ -1780,9 +1782,11 @@ class Health:
         self.outage_file = os.fspath(outage_file)
         self.outage_since = None
         self.outage_pending = set()
-        self.outage_push_lock = threading.Lock()
-        self.outage_push_queue = collections.deque(maxlen=8)
-        self.outage_push_running = False
+        self.health_push_lock = threading.Lock()
+        self.health_push_queue = collections.deque(maxlen=zorcam_config.CLIP_ALERT_LIMIT + 8)
+        self.health_push_running = False
+        self.clip_events = set()
+        self.pending_pushes = set()
         self.load_outage()
 
     def load_outage(self):
@@ -1863,29 +1867,40 @@ class Health:
                 return self.record_outage_event(now, recovered=True)
         return None
 
-    def queue_outage_push(self, title, body):
+    def queue_health_push(self, title, body, clip=None):
         if PUSH is None:
+            if clip:
+                zorcam_config.claim_clip_failure(clip)
             return
-        with self.outage_push_lock:
-            if len(self.outage_push_queue) == self.outage_push_queue.maxlen:
-                log("camera outage push: delivery queue is full")
+        with self.health_push_lock:
+            if clip in self.pending_pushes:
                 return
-            self.outage_push_queue.append((title, body))
-            if not self.outage_push_running:
-                threading.Thread(target=self.send_outage_pushes, daemon=True).start()
-                self.outage_push_running = True
+            if len(self.health_push_queue) == self.health_push_queue.maxlen:
+                log("admin health push: delivery queue is full")
+                return
+            self.health_push_queue.append((title, body, clip))
+            if clip:
+                self.pending_pushes.add(clip)
+            if not self.health_push_running:
+                threading.Thread(target=self.send_health_pushes, daemon=True).start()
+                self.health_push_running = True
 
-    def send_outage_pushes(self):
+    def send_health_pushes(self):
         while True:
-            with self.outage_push_lock:
-                if not self.outage_push_queue:
-                    self.outage_push_running = False
+            with self.health_push_lock:
+                if not self.health_push_queue:
+                    self.health_push_running = False
                     return
-                title, body = self.outage_push_queue.popleft()
+                title, body, clip = self.health_push_queue.popleft()
             try:
-                camera_outage_push(title, body)
+                if not clip or zorcam_config.claim_clip_failure(clip):
+                    admin_health_push(title, body)
             except Exception:
-                log("camera outage push: delivery failed")
+                log("admin health push: delivery failed")
+            finally:
+                if clip:
+                    with self.health_push_lock:
+                        self.pending_pushes.discard(clip)
 
     def capture_status(self, cam_id):
         try:
@@ -1983,7 +1998,18 @@ class Health:
                     log(f"health: recovered {key}: {text}")
             self.write_summary(checks, now)
         if notification:
-            self.queue_outage_push(*notification)
+            self.queue_health_push(*notification)
+        failures = zorcam_config.clip_failures()
+        title, body = Msg("health.clip_failed"), Msg("health.clip_failed_body")
+        with self.lock:
+            self.clip_events.intersection_update(key for _, key, _ in failures)
+            for when, key, _ in failures:
+                if key not in self.clip_events:
+                    self.events.appendleft((when, title, body, False))
+                    self.clip_events.add(key)
+        for _, key, seen in failures:
+            if not seen:
+                self.queue_health_push(title, body, key)
 
     def write_summary(self, checks, now):
         """Итог проверок для отчёта в админку облака (zorcam-nvr-cloud читает его раз в час): только ключи, итог и

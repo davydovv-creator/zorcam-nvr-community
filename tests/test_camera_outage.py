@@ -106,7 +106,7 @@ def test_episode_survives_gallery_restart_without_duplicate_push(scene, monkeypa
     first, second, _ = scene.statuses
     scene.statuses[first] = scene.statuses[second] = scene.stale
     enqueued = []
-    monkeypatch.setattr(app.Health, "queue_outage_push", lambda self, title, body: enqueued.append(title.key))
+    monkeypatch.setattr(app.Health, "queue_health_push", lambda self, title, body: enqueued.append(title.key))
     scene.poll()
     assert scene.path.stat().st_mode & 0o777 == 0o600
     assert enqueued == [OUTAGE]
@@ -125,7 +125,7 @@ def test_temporarily_disabled_camera_can_confirm_recovery(scene, monkeypatch, re
     first, second, _ = scene.statuses
     scene.statuses[first] = scene.statuses[second] = scene.stale
     enqueued = []
-    monkeypatch.setattr(app.Health, "queue_outage_push", lambda self, title, body: enqueued.append(title.key))
+    monkeypatch.setattr(app.Health, "queue_health_push", lambda self, title, body: enqueued.append(title.key))
     scene.poll()
     scene.cams[0]["enabled"] = False
     scene.poll()
@@ -237,5 +237,86 @@ def test_queued_alert_does_not_send_without_a_current_admin(monkeypatch):
     monkeypatch.setattr(app.zorcam_users, "load", lambda: {"admin": {"role": "viewer"}})
     send_attempts = []
     monkeypatch.setattr(app, "PUSH", SimpleNamespace(send_all=lambda *args, **kwargs: send_attempts.append(args)))
-    app.camera_outage_push(app.Msg(OUTAGE), app.Msg(OUTAGE + "_body"))
+    app.admin_health_push(app.Msg(OUTAGE), app.Msg(OUTAGE + "_body"))
     assert send_attempts == []
+
+
+def test_two_missing_clips_are_two_private_admin_alerts(scene, monkeypatch, tmp_path):
+    """[SPEC-003 AC-3] Fail even the placeholder. No repeated pushes across gallery restart."""
+    import daemon
+    from concurrent.futures import ThreadPoolExecutor
+    alerts = tmp_path / "alerts"
+    monkeypatch.setattr(app.zorcam_config, "CLIP_ALERTS", str(alerts))
+    monkeypatch.setattr(daemon, "CAMERA_ID", "private-camera")
+    monkeypatch.setattr(daemon, "VIDEO_DIR", str(tmp_path / "missing"))
+    monkeypatch.setattr(app.zorcam_users, "load", lambda: {"admin": {"role": "admin"}, "guest": {"role": "viewer"}})
+    sent, done = [], threading.Event()
+
+    def send(message, log, users):
+        assert users == {"admin"}
+        sent.append([message({"lang": lang, "user": "admin"}) for lang in ("ru", "en")])
+        if len(sent) == 2:
+            done.set()
+        raise OSError("offline")
+
+    monkeypatch.setattr(app, "PUSH", SimpleNamespace(send_all=send))
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        list(pool.map(lambda name: daemon.save_event(b"jpeg", name, (0, 1)), ("one", "one", "two")))
+    scene.poll()
+    scene.poll()
+    assert done.wait(3)
+    assert len(scene.health.events) == 2
+    for ru, en in sent:
+        assert ru["title"] != en["title"] and ru["body"] != en["body"]
+        assert "private-camera" not in str((ru, en))
+    assert sent[0][0]["tag"] != sent[1][0]["tag"]
+    daemon.save_event(b"jpeg", "one", (0, 1))
+    other = app.Health(outage_file=scene.path)
+    scene.poll(other)
+    assert len(other.events) == 2 and len(sent) == 2
+    assert "clip" not in open(app.zorcam_cloud.HEALTH_FILE).read()
+
+
+def test_clip_alert_directory_does_not_follow_links(scene, monkeypatch, tmp_path):
+    target = tmp_path / "target"
+    target.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(target)
+    monkeypatch.setattr(app.zorcam_config, "CLIP_ALERTS", str(link))
+    assert not app.zorcam_config.report_clip_failure("test", "event")
+    scene.poll()
+    assert not list(target.iterdir()) and not scene.health.events
+
+
+def test_alerts_are_bounded_and_keep_working_after_a_burst(scene, monkeypatch, tmp_path):
+    """[SPEC-003 AC-3] Private RAM markers, bounded pending set and replay receipts."""
+    config = app.zorcam_config
+    monkeypatch.setattr(config, "CLIP_ALERTS", str(tmp_path / "alerts"))
+    monkeypatch.setattr(config, "CLIP_ALERT_LIMIT", 4)
+    for i in range(4):
+        assert config.report_clip_failure("test", str(i))
+    assert not config.report_clip_failure("test", "overflow")
+    for _, key, _ in config.clip_failures():
+        assert config.claim_clip_failure(key)
+        assert not config.claim_clip_failure(key)
+    assert config.report_clip_failure("test", "next")
+    assert sum(not seen for _, _, seen in config.clip_failures()) == 1
+
+
+def test_gallery_restart_does_not_lose_unsent_clip(scene, monkeypatch, tmp_path):
+    """[SPEC-003 AC-3] A gallery restart before dispatch leaves the pending signal intact."""
+    config = app.zorcam_config
+    monkeypatch.setattr(config, "CLIP_ALERTS", str(tmp_path / "alerts"))
+    monkeypatch.setattr(app, "PUSH", object())
+    sent = threading.Event()
+    monkeypatch.setattr(app, "admin_health_push", lambda *args: sent.set())
+    assert config.report_clip_failure("test", "event")
+    scene.health.health_push_running = True  # worker busy with another delivery
+    scene.poll()
+    scene.poll()
+    assert len(scene.health.health_push_queue) == 1
+    assert len(scene.health.events) == 1 and not sent.is_set()
+    other = app.Health(outage_file=scene.path)
+    scene.poll(other)
+    assert sent.wait(3) and len(other.events) == 1
+    assert config.clip_failures()[0][2]

@@ -230,10 +230,14 @@ body.embed .empty { color:rgba(255,255,255,0.7); padding:24px 16px; }
 .tl-range::-moz-range-progress { height:2px; border-radius:0; background:var(--text); }
 /* Keep the native slider for touch and keyboard. Draw the pointer on the exact
    same axis as motion, including fractional positions around recording gaps. */
+/* WebKit can paint a native shadow even with a transparent background. */
 .tl-range::-webkit-slider-thumb {
-  -webkit-appearance:none; appearance:none; width:14px; height:44px; margin-top:-21px; background:transparent; border:0;
+  -webkit-appearance:none; appearance:none; width:14px; height:44px; margin-top:-21px;
+  background:transparent; border:0; opacity:0;
 }
-.tl-range::-moz-range-thumb { width:14px; height:44px; border:0; background:transparent; }
+.tl-range::-moz-range-thumb {
+  width:14px; height:44px; background:transparent; border:0; opacity:0;
+}
 .tl-strip { position:relative; height:40px; margin:0 7px 8px; cursor:pointer; }
 .tl-range:enabled + .tl-strip::after {
   content:""; position:absolute; pointer-events:none; left:var(--p,0%); transform:translateX(-50%);

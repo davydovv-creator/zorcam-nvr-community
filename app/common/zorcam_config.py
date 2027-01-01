@@ -539,6 +539,91 @@ def parse_frame_name(name):
     return when, m.group(8) is not None
 
 
+CLIP_ALERTS = "/dev/shm/zorcam_clip_alerts"
+CLIP_ALERT_LIMIT = 128
+
+
+@contextlib.contextmanager
+def _clip_alert_dir(*, create=False):
+    """Both services run as the same system user. Never trust a pre-created public directory."""
+    if create:
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(CLIP_ALERTS, 0o700)
+    fd = os.open(CLIP_ALERTS, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise PermissionError("unsafe clip alert directory")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def report_clip_failure(camera, name):
+    """One empty marker per event, even when cleanup or the gallery is temporarily offline."""
+    key = hashlib.sha256(f"{camera}/{name}".encode()).hexdigest()
+    try:
+        with _clip_alert_dir(create=True) as fd:
+            names = os.listdir(fd)
+            if key in names or key + ".seen" in names:
+                return True
+            if sum(not entry.endswith(".seen") for entry in names) >= CLIP_ALERT_LIMIT:
+                # A prolonged gallery outage must not fill tmpfs.
+                return False
+            os.close(os.open(key, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=fd))
+            return True
+    except FileExistsError:
+        return True
+    except OSError:
+        return False
+
+
+def clip_failures():
+    """Pending signals survive a gallery restart. Keep recent receipts to rebuild local history."""
+    pending, seen = [], []
+    try:
+        with _clip_alert_dir() as fd:
+            for name in os.listdir(fd):
+                if not re.fullmatch(r"[a-f0-9]{64}(?:\.seen)?", name):
+                    continue
+                try:
+                    when = os.stat(name, dir_fd=fd, follow_symlinks=False).st_mtime
+                except FileNotFoundError:
+                    continue
+                if name.endswith(".seen"):
+                    seen.append((when, name[:-5], True))
+                else:
+                    pending.append((when, name, False))
+            seen.sort()
+            keep = CLIP_ALERT_LIMIT // 2
+            for _, key, _ in seen[:-keep]:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(key + ".seen", dir_fd=fd)
+            return sorted(pending + seen[-keep:])
+    except OSError:
+        return []
+
+
+def claim_clip_failure(key):
+    """Claim immediately before the delivery attempt. Atomic across gallery workers."""
+    if not re.fullmatch(r"[a-f0-9]{64}", key):
+        return False
+    try:
+        with _clip_alert_dir() as fd:
+            try:
+                os.link(key, key + ".seen", src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+            except FileExistsError:
+                return False
+            finally:
+                # A crash between link and unlink leaves two names for the same receipt.
+                with contextlib.suppress(OSError):
+                    os.stat(key + ".seen", dir_fd=fd, follow_symlinks=False)
+                    os.unlink(key, dir_fd=fd)
+            return True
+    except OSError:
+        return False
+
+
 def capture_status_file(cam_id):
     """State of the camera's detector for the gallery (monitoring, Settings), in memory."""
     return f"/dev/shm/zorcam_capture_{cam_id}.json"

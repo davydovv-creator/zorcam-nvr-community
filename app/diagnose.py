@@ -151,15 +151,16 @@ def history(directory="/dev/shm"):
 def live_sources(days):
     since = f"-{days} days"
     recordings = os.path.join(STATE_DIR, "recordings")
-    kernel = run(["journalctl", "_TRANSPORT=kernel", "--since", since, "-o", "short-iso", "--no-pager", "-q"])
-    if not kernel.strip():
-        kernel = run(["dmesg", "-T"])
+    kernel = run(["journalctl", "_TRANSPORT=kernel", "--since", since, "-o", "short-iso", "--no-pager"])
+    if not kernel.strip() or kernel.strip() == "-- No entries --":
+        kernel = run(["dmesg", "--time-format", "iso"]) or run(["dmesg", "-T"])
     services = run(["journalctl", "--since", since, "-o", "short-iso", "--no-pager", "-q"]
                    + [a for s in SERVICES for a in ("-u", s)])
     monitor = run(["journalctl", "-t", "zorcam-nvr-debug", "--since", since, "-o", "short-iso", "--no-pager", "-q"])
     boots = run(["journalctl", "--list-boots", "--no-pager", "-q"])
     return {
         "kernel": kernel.splitlines(),
+        "carrier": ethernet_carrier(),
         "services": services.splitlines(),
         "monitor": monitor.splitlines(),
         "throttled": run(["vcgencmd", "get_throttled"]).strip(),
@@ -187,8 +188,10 @@ def archive_sources(path):
         for m in tar.getmembers():
             if m.isfile() and m.name.endswith(".txt"):
                 texts[os.path.basename(m.name)] = tar.extractfile(m).read().decode(errors="replace")
-    journal = (texts.get("journal-previous-boot.txt", "") + "\n" + texts.get("journal-this-boot.txt", "")).splitlines()
-    kernel = [line for line in journal if " kernel: " in line] + texts.get("dmesg.txt", "").splitlines()
+    journal = (texts.get("journal-previous-boot.txt", "") + "\n-- Boot current --\n"
+               + texts.get("journal-this-boot.txt", "")).splitlines()
+    kernel = [line for line in journal if " kernel: " in line or line.startswith("-- Boot ")]
+    kernel.extend(texts.get("dmesg.txt", "").splitlines())
     services = [line for line in journal if any(s in line for s in SERVICES) or "daemon.py" in line or "app.py" in line]
     throttled = re.search(r"throttled=0x[0-9a-fA-F]+", texts.get("system.txt", ""))
     boots = [b for b in texts.get("boots.txt", "").splitlines() if re.match(r"\s*-?\d+\s", b)]
@@ -245,6 +248,55 @@ def monitor_stats(lines):
     return stats
 
 
+def ethernet_carrier():
+    try:
+        with open("/sys/class/net/eth0/carrier", encoding="ascii") as f:
+            return {"0": False, "1": True}.get(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def ethernet_report(lines, carrier, now=None):
+    """Only pair timestamped transitions in one boot. An archive has no current carrier."""
+    down, details, untimed = None, [], False
+    for line in lines:
+        if line.startswith("-- Boot ") or "kernel: Linux version " in line:
+            down = None
+            continue
+        match = re.search(r"\beth0: Link is (Down|Up)\b", line, re.I)
+        if not match:
+            continue
+        stamp = line_time(line)
+        if stamp is None or stamp.tzinfo is None:
+            untimed = True
+            continue
+        if match[1].lower() == "down":
+            down = down or stamp
+        elif down is not None:
+            seconds = int(stamp.timestamp() - down.timestamp())
+            if seconds >= 0:
+                details.append(f"    {down.isoformat()} to {stamp.isoformat()} ({seconds} s)")
+            down = None
+
+    count = len(details)
+    status = WARN if count else INFO if carrier is None else OK
+    state = {True: "up", False: "down", None: "unknown"}[carrier]
+    if untimed:
+        details.append("    some link messages lack a dated timestamp, duration unknown")
+    if carrier is False:
+        status = WARN
+        elapsed = (time.time() if now is None else now) - down.timestamp() if down else -1
+        if elapsed >= 0:
+            details.append(f"    down since {down.isoformat()} ({int(elapsed)} s so far)")
+        else:
+            details.append("    down since unknown time")
+    elif down is not None:
+        details.append(f"    {down.isoformat()} down, recovery time unknown")
+        status = WARN
+    return (status, "Ethernet", f"eth0 now {state}, {count} completed link outages in available logs",
+            details[-5:], "Check switch port logs, cabling and power." if status == WARN else "")
+
+
 def analyze(src):
     """[(status, area, summary, [details], advice)] for every area; the same order as the report."""
     out = []
@@ -252,6 +304,8 @@ def analyze(src):
     svc = {k: matches(src["services"], p) for k, p in SERVICE_PATTERNS.items()}
     mon = monitor_stats(src["monitor"])
     value, flags = decode_throttled(src["throttled"])
+
+    out.append(ethernet_report(src["kernel"], src.get("carrier")))
 
     # power
     details = []

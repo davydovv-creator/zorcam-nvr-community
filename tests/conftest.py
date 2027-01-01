@@ -23,6 +23,7 @@ import zorcam_config  # noqa: E402
 # detector state files in the temporary folder too: on a Pi /dev/shm holds the real ones
 SHM = os.path.join(HOME, "shm")
 os.makedirs(SHM)
+zorcam_config.CLIP_ALERTS = os.path.join(SHM, "clip-alerts")
 zorcam_config.capture_status_file = lambda cam_id: os.path.join(SHM, f"zorcam_capture_{cam_id}.json")
 
 import onvif  # noqa: E402

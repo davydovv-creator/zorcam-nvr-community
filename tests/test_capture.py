@@ -1000,3 +1000,146 @@ def test_snapshot_can_reuse_only_its_own_synced_trigger(tmp_path, monkeypatch, f
     assert syncs == expected
     poster.unlink()
     assert snapshot.read_bytes() == trigger
+
+
+def test_stalled_recorder_is_reaped_without_clearing_buffer(tmp_path, monkeypatch):
+    """[SPEC-003 AC-2] Stale files from an earlier process must not mask a stall."""
+    from types import SimpleNamespace
+    now = [0]
+    starts, kills = [], []
+    buffer = tmp_path / "segments"
+    monkeypatch.setattr(daemon, "SEGMENT_DIR", str(buffer))
+    monkeypatch.setattr(daemon, "time", SimpleNamespace(monotonic=lambda: now[0], time=lambda: 100 + now[0],
+                                                       sleep=lambda n: now.__setitem__(0, now[0] + n)))
+    monkeypatch.setattr(daemon, "SEGMENT_KEEP", 300)
+    monkeypatch.setattr(daemon, "log", lambda msg: None)
+
+    class Process:
+        def poll(self):
+            return None
+
+        def kill(self):
+            kills.append(now[0])
+
+        def wait(self, timeout):
+            assert kills and timeout > 0
+            self.reaped = True
+
+    def start(*args, **kwargs):
+        if starts:
+            assert starts[0].reaped and (buffer / "seg_100.ts").read_bytes() == b"saved"
+            raise StopIteration
+        (buffer / "seg_100.ts").write_bytes(b"saved")
+        starts.append(Process())
+        return starts[0]
+
+    monkeypatch.setattr(daemon.subprocess, "Popen", start)
+    with pytest.raises(StopIteration):
+        daemon.keep_segments()
+    assert len(kills) == 1 and 120 <= kills[0] <= 125
+
+
+def test_segment_progress_grace_and_long_gop():
+    """[SPEC-003 AC-2] No immediate restart on launch or with 40 second segments."""
+    watch = daemon.SegmentWatch(0)
+    for t in range(0, 162, 2):
+        assert not watch.stalled(t, {t // 40})
+    assert watch.stalled(281, {4})
+    assert not daemon.SegmentWatch(300).stalled(359, set())
+
+
+@pytest.mark.parametrize("initial,values,elapsed", [
+    (False, [False, True], 1), (False, [True], 0), (True, [True, False, None, True], 3),
+    (None, [None] * 61, 60), (False, [False] * 61, 60), (True, [True] * 61, 60),
+])
+def test_backoff_wakes_only_on_observed_link_return(monkeypatch, initial, values, elapsed):
+    """[SPEC-003 AC-5] Keep the heartbeat even during long outages."""
+    states, beats, pulses = iter(values), [], []
+    monkeypatch.setattr(daemon, "ethernet_carrier", lambda: next(states))
+    monkeypatch.setattr(daemon.time, "sleep", lambda delay: beats.append(delay))
+    monkeypatch.setattr(daemon.STATUS, "update", lambda: pulses.append(1))
+    assert daemon.wait_retry(60, initial) == (elapsed < 60)
+    assert sum(beats) == elapsed == len(pulses)
+
+
+def test_slow_poster_does_not_duplicate_jpeg(tmp_path, monkeypatch):
+    """[SPEC-003 AC-6] A sync taking 150 ms still needs just one JPEG and one fdatasync."""
+    from types import SimpleNamespace
+    monkeypatch.setattr(daemon, "VIDEO_DIR", str(tmp_path))
+    monkeypatch.setattr(daemon, "RAW_DIR", str(tmp_path))
+    syncs = []
+    monkeypatch.setattr(daemon, "sync_and_drop", lambda fd: syncs.append(os.fstat(fd).st_size))
+    writer = daemon.PosterWriter(b"jpeg", "event", None)
+    # Simulate the same sync latency without racing a real timer.
+    monkeypatch.setattr(writer, "join", lambda timeout: writer.run() if timeout >= .15 else None)
+    monkeypatch.setattr(writer, "is_alive", lambda: not syncs)
+    items = iter([("event_m", b"jpeg", writer)])
+    monkeypatch.setattr(daemon, "SNAPSHOTS", SimpleNamespace(get=lambda: next(items)))
+    with pytest.raises(StopIteration):
+        daemon.write_snapshots()
+    assert (tmp_path / "event_m.jpg").samefile(tmp_path / "event.jpg")
+    assert syncs == [4]
+
+
+def test_stubborn_recorder_never_gets_a_second_writer(tmp_path, monkeypatch):
+    """[SPEC-003 AC-2] A timeout while reaping must not permit concurrent writers."""
+    from types import SimpleNamespace
+    now, spawns, kills = [0], [], []
+
+    def step(delay):
+        now[0] += delay
+        if now[0] > 128:
+            raise StopIteration
+
+    def wait(timeout):
+        raise daemon.subprocess.TimeoutExpired("ffmpeg", timeout)
+
+    def start(*args, **kwargs):
+        spawns.append(now[0])
+        return SimpleNamespace(poll=lambda: None, kill=lambda: kills.append(now[0]), wait=wait)
+
+    monkeypatch.setattr(daemon.subprocess, "Popen", start)
+    monkeypatch.setattr(daemon, "SEGMENT_DIR", str(tmp_path / "segments"))
+    monkeypatch.setattr(daemon, "log", lambda msg: None)
+    monkeypatch.setattr(daemon, "time", SimpleNamespace(monotonic=lambda: now[0], time=lambda: now[0], sleep=step))
+    with pytest.raises(StopIteration):
+        daemon.keep_segments()
+    assert spawns == [0] and kills == [60, 120]
+
+
+def test_segment_progress_across_clock_rollback_and_initial_long_gop():
+    """[SPEC-003 AC-2] An old future-dated file must not hide a new sequence."""
+    watch = daemon.SegmentWatch(0)
+    for t in range(0, 200, 2):
+        stamp = t - t % 4
+        assert not watch.stalled(t, {1000, 1000 + stamp - (300 if t >= 10 else 0)})
+    watch = daemon.SegmentWatch(0)
+    for t in range(0, 300, 2):
+        assert not watch.stalled(t, {t // 70})
+
+
+def test_replacement_recorder_does_not_get_credit_for_predecessor(tmp_path, monkeypatch):
+    """[SPEC-003 AC-2] An inherited segment is playable history, not startup progress."""
+    from types import SimpleNamespace
+    now, starts, kills = [0], [], []
+    buffer = tmp_path / "segments"
+
+    def start(*args, **kwargs):
+        starts.append(now[0])
+        if len(starts) == 1:
+            (buffer / "seg_100.ts").write_bytes(b"history")
+            return SimpleNamespace(poll=lambda: 0, returncode=0)
+        if len(starts) == 3:
+            raise StopIteration
+        return SimpleNamespace(poll=lambda: None, kill=lambda: kills.append(now[0]), wait=lambda timeout: 0)
+
+    monkeypatch.setattr(daemon.subprocess, "Popen", start)
+    monkeypatch.setattr(daemon, "SEGMENT_DIR", str(buffer))
+    monkeypatch.setattr(daemon, "SEGMENT_KEEP", 300)
+    monkeypatch.setattr(daemon, "log", lambda msg: None)
+    monkeypatch.setattr(daemon, "time", SimpleNamespace(monotonic=lambda: now[0], time=lambda: 100 + now[0],
+                                                       sleep=lambda n: now.__setitem__(0, now[0] + n)))
+    with pytest.raises(StopIteration):
+        daemon.keep_segments()
+    assert kills == [starts[1] + 60]
+    assert (buffer / "seg_100.ts").read_bytes() == b"history"

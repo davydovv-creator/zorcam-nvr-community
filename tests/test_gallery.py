@@ -3351,6 +3351,15 @@ def test_timelapse_speeds_are_real_time_multipliers(server, cookies):
         assert piece in js, piece
 
 
+def test_timelapse_only_draws_the_custom_pointer(server, cookies):
+    """The native thumb keeps its touch target without painting a background or shadow over the timeline."""
+    css = assets(server, request(server, "GET", "/?tab=all&cam=front", cookie=cookies["bob"])[2])
+    for thumb in ("::-webkit-slider-thumb", "::-moz-range-thumb"):
+        rule = css.split(".tl-range" + thumb + " {", 1)[1].split("}", 1)[0]
+        assert "opacity:0;" in rule and "background:transparent;" in rule and "height:44px;" in rule
+    assert ".tl-range:enabled + .tl-strip::after" in css
+
+
 def test_timelapse_strip_shows_gaps(server, cookies):
     """A pause in the recording (the camera was off) takes its real length on the strip and the slider: a gap .g;
     the hours inside it are marked where they are in time; a tap or a slide into it lands on its nearer edge."""

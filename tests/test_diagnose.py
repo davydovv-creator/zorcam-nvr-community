@@ -186,3 +186,42 @@ def test_history_reads_only_bounded_numeric_metrics(tmp_path):
     assert "secret" not in result and "failed lan slots=" in result
     assert "writes=4 slow=2 errors=1 max_ms=3200" in result and "pending_ms=1500" in result
     assert diagnose.history(tmp_path / "missing") == []
+
+
+def test_ethernet_tracks_one_outage_per_link_and_boot():
+    """[SPEC-003 AC-1] [SPEC-003 AC-4] No device identifiers or raw journal lines."""
+    lines = ["2027-01-01T21:48:51+03:00 private kernel: lan78xx usb eth0: Link is Down",
+             "2027-01-01T21:48:55+03:00 private kernel: eth0: Link is Down",
+             "2027-01-01T21:48:56+03:00 private kernel: wlan0: Link is Up",
+             "2027-01-01T21:49:39+03:00 private kernel: lan78xx usb eth0: Link is Up - 1Gbps/Full"]
+    row = next(r for r in diagnose.analyze(dict(HEALTHY, kernel=lines)) if r[1] == "Ethernet")
+    assert row[0] == diagnose.WARN and "48 s" in str(row) and "21:48:51" in str(row) and "private" not in str(row)
+    for boundary in ("-- Boot abc --", "kernel: Linux version 6.18"):
+        assert "48 s" not in str(diagnose.ethernet_report([lines[0], boundary, lines[-1]], None))
+    now = diagnose.line_time(lines[-1]).timestamp()
+    assert "48 s" in str(diagnose.ethernet_report(lines[:1], False, now))
+    assert "49 s" in str(diagnose.ethernet_report(lines[:1], False, now + 1))
+    assert diagnose.ethernet_report([], None)[0] == diagnose.INFO
+    assert diagnose.ethernet_report([], False)[0] == diagnose.WARN
+    assert diagnose.ethernet_report([], True)[0] == diagnose.OK
+
+
+def test_ethernet_in_archive_respects_boot_boundary_and_unknown_dates(tmp_path):
+    """[SPEC-003 AC-4] A debug archive must never use today's carrier or span two boots."""
+    import io
+    import tarfile
+    data = {
+        "journal-previous-boot.txt": "2027-01-01T10:00:00+03:00 pi kernel: eth0: Link is Down",
+        "journal-this-boot.txt": "2027-01-01T10:30:00+03:00 pi kernel: eth0: Link is Up\n"
+                                 "2027-01-01T10:31:00+03:00 pi kernel: eth0: Link is Down\n"
+                                 "2027-01-01T10:31:45+03:00 pi kernel: eth0: Link is Up",
+    }
+    path = tmp_path / "debug.tar"
+    with tarfile.open(path, "w") as archive:
+        for name, value in data.items():
+            item = tarfile.TarInfo(name)
+            item.size = len(value)
+            archive.addfile(item, io.BytesIO(value.encode()))
+    row = next(r for r in diagnose.analyze(diagnose.archive_sources(path)) if r[1] == "Ethernet")
+    assert "45 s" in str(row) and "1800 s" not in str(row) and "now unknown" in str(row)
+    assert "duration unknown" in str(diagnose.ethernet_report(["Jan 01 10:30:00 pi kernel: eth0: Link is Down"], None))

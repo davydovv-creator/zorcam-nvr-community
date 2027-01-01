@@ -437,7 +437,9 @@ class PosterWriter(threading.Thread):
 
     def link_snapshot(self, path):
         """One immutable JPEG for a trigger also due in Timelapse. Only the writer waits, never detection."""
-        self.join(0.05)
+        # On a busy card a second write of the same JPEG competes with the first sync.
+        # Wait only in the snapshot worker, well below the minimum snapshot interval.
+        self.join(0.5)
         if self.is_alive() or not self.already_synced(self.poster):
             return False
         temporary = path + PART
@@ -516,6 +518,9 @@ def save_event(poster, name, window, box=None, motion_wall=None, poster_thread=N
             except OSError:
                 pass
 
+    if CAMERA_ID and not zorcam_config.report_clip_failure(CAMERA_ID, name):
+        log("clip failure alert unavailable")
+
 
 def recover_clips(names):
     """Ролики, которые прошлый процесс камеры не дописал (его остановили посреди склейки, или файл без индекса), —
@@ -535,6 +540,8 @@ def recover_clips(names):
                 or (name + ".mp4" in present and mp4_complete(path[:-4] + ".mp4"))):
             continue
         log(f"unfinished clip {name}.mp4")
+        if CAMERA_ID and not zorcam_config.report_clip_failure(CAMERA_ID, name):
+            log("clip failure alert unavailable")
         try:
             with open(path, "rb") as f:
                 poster = f.read()
@@ -635,34 +642,72 @@ def segmenter_cmd(audio=False):
     ]
 
 
+class SegmentWatch:
+    """Observe rotation of the main stream, independently of the detector's substream."""
+
+    def __init__(self, now, existing=()):
+        self.last = now
+        self.previous = set(existing)
+        self.started = False
+        self.timeout = STALL_MAX
+
+    def stalled(self, now, current):
+        # A time correction can put fresh files before older ones in filename order.
+        if current - self.previous:
+            interval = now - self.last
+            self.timeout = max(STALL_MAX, min(3 * interval, 3 * STALL_MAX)) if self.started else 2 * STALL_MAX
+            self.started = True
+            self.last = now
+        self.previous = current
+        return now - self.last >= self.timeout
+
+
 def keep_segments():
-    """Поток записи «Потока»: держит ffmpeg, который режет видео камеры на куски в /dev/shm (кольцевой буфер
-    в памяти, SD-карта не изнашивается), перезапускает его, если он завершился, и удаляет куски старше SEGMENT_KEEP."""
+    """Only this thread controls the recorder. Retain the ring across retries."""
     shutil.rmtree(SEGMENT_DIR, ignore_errors=True)
-    os.makedirs(SEGMENT_DIR, exist_ok=True)
-    proc, started = None, 0.0
+    proc, retry_at = None, 0.0
     while True:
-        if (proc is None or proc.poll() is not None) and time.time() - started >= RESTART_DELAY:
-            if proc is not None:
-                log(f"stream recorder exited with code {proc.returncode}, restarting it")
-            if not os.path.isdir(SEGMENT_DIR):
-                # папку в /dev/shm может удалить не детектор (systemd-logind при выходе пользователя из последнего
-                # сеанса чистит его файлы в /dev/shm): без неё ffmpeg сразу завершается (код 254, ENOENT)
-                log(f"stream buffer {SEGMENT_DIR} is gone, creating it again")
+        now = time.monotonic()
+        if proc is not None and proc.poll() is not None:
+            log(f"stream recorder exited with code {proc.returncode}, restarting it")
+            proc = None
+        if proc is None and now >= retry_at:
+            try:
                 os.makedirs(SEGMENT_DIR, exist_ok=True)
-            audio = clip_audio()  # при каждом запуске заново: кодек или флаг камеры могли смениться
-            if audio:
-                log("stream recorder: the camera's sound goes into the clips")
-            proc = subprocess.Popen(segmenter_cmd(audio), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL, env=CHILD_ENV, preexec_fn=die_with_parent)
-            started = time.time()
-        now = time.time()
+                audio = clip_audio()
+                if audio:
+                    log("stream recorder: the camera's sound goes into the clips")
+                existing = {start for start, _ in segments()}
+                proc = subprocess.Popen(segmenter_cmd(audio), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL, env=CHILD_ENV, preexec_fn=die_with_parent)
+                watch = SegmentWatch(time.monotonic(), existing)
+            except OSError as exc:
+                log(f"stream recorder start failed (errno {exc.errno})")
+            retry_at = time.monotonic() + RESTART_DELAY
+
+        wall = time.time()
+        current = set()
         for start, path in segments():
-            if now - start > SEGMENT_KEEP:
+            if wall - start > SEGMENT_KEEP:
                 try:
                     os.remove(path)
                 except OSError:
                     pass
+            elif proc is not None:
+                try:
+                    if start in watch.previous or os.path.getsize(path):
+                        current.add(start)
+                except OSError:
+                    pass
+        if proc is not None and watch.stalled(time.monotonic(), current):
+            log("stream recorder stalled, restarting only the recorder")
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+                proc = None
+            except (OSError, subprocess.TimeoutExpired):
+                # Never spawn another writer until poll() confirms the old one has gone.
+                watch = SegmentWatch(time.monotonic())
         time.sleep(2)
 
 
@@ -988,6 +1033,29 @@ def set_error(reason, detail="", reconnect=False):
                   last_error_msg={"reason": reason.to_dict(), "detail": detail})
 
 
+def ethernet_carrier():
+    try:
+        with open("/sys/class/net/eth0/carrier", encoding="ascii") as f:
+            return {"0": False, "1": True}.get(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def wait_retry(delay, previous):
+    """Interrupt backoff once per observed down/up transition. Unknown is not a transition."""
+    for elapsed in range(delay + 1):
+        current = ethernet_carrier()
+        if previous is False and current is True:
+            log("Ethernet link recovered, retrying now")
+            return True
+        if current is not None:
+            previous = current
+        if elapsed < delay:
+            time.sleep(1)
+            STATUS.update()
+    return False
+
+
 def run_camera():
     """Процесс одной камеры: подключение через go2rtc, детектор, ролики; при обрыве — переподключение."""
     if CAM is None or not CAM.get("enabled", True):
@@ -1014,6 +1082,7 @@ def run_camera():
     delay = RETRY_MIN
     while True:
         RUN["streamed"] = 0.0
+        link = ethernet_carrier()
         sub = SOURCE.sub(time.time())
         try:
             run_once(sub)
@@ -1029,9 +1098,8 @@ def run_camera():
         delay = retry_delay(delay, RUN["streamed"])
         if delay > RETRY_MIN:
             log(f"next connection attempt in {delay} s")
-        for _ in range(delay):  # пауза перед переподключением, не переставая обновлять файл состояния
-            time.sleep(1)
-            STATUS.update()
+        if wait_retry(delay, link):
+            delay = RETRY_MIN
 
 
 def stop_workers(workers):
