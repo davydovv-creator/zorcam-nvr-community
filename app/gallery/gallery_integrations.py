@@ -124,6 +124,11 @@ class Integrations:
                 ),
             )
         st = self.skill.status()
+        last = ""
+        if st["last_result"]:
+            key, result = st["last_result"]
+            name = next((cam["name"] for cam in self.cameras() if cam["id"] == key), t(lang, "cam.section"))
+            last = h("span", t(lang, "ya.last", result=f"{name} · {result}"), class_="sub")
         rows = [
             (t(lang, "ya.endpoint"), f"{base}/yandex"),
             (t(lang, "ya.client_id"), yandex.CLIENT_ID),
@@ -142,7 +147,7 @@ class Integrations:
             h(
                 "div",
                 state,
-                h("span", t(lang, "ya.last", result=st["last_result"]), class_="sub") if st["last_result"] else "",
+                last,
                 class_="k",
             ),
             class_="row",

@@ -190,9 +190,9 @@ def test_camera_fields_are_checked(key, raw):
     assert errors[key].text("en") != errors[key].text("ru")
 
 
-def test_every_camera_field_has_a_form_label():
+def test_only_editable_camera_fields_have_form_labels():
     for key, *_ in zorcam_config.CAMERA_FIELDS:
-        assert f"cam.label.{key}" in i18n.STRINGS, key
+        assert (f"cam.label.{key}" in i18n.STRINGS) == (key != "id"), key
 
 
 def test_camera_recording_defaults():

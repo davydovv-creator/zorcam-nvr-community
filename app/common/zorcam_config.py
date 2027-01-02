@@ -347,10 +347,10 @@ def probe_camera(url, timeout=5):
 # ---------------------------------------------------------------- cameras
 
 # Cameras: /var/lib/zorcam-nvr/config/cameras.json, {"cameras": [{field: value}]} in the order they are shown.
-# (key, default, type, description); the form shows cam.label.<key> (and cam.hint.<key>) of zorcam_i18n.STRINGS
+# (key, default, type, description); editable fields use cam.label.<key> (and cam.hint.<key>) of zorcam_i18n.STRINGS
 CAMERA_FIELDS = [
     ("id", "", str,
-     "Camera ID: the name of its recordings folders /var/lib/zorcam-nvr/recordings/<id> and <id>_videos and of its go2rtc stream "
+     "Automatic internal key for the recordings folders <id> and <id>_videos and the go2rtc stream "
      "(Latin letters, digits, - and _). It cannot be changed later"),
     ("name", "", str,
      "Camera name: the title above its Live player, its tab on Videos and Timelapse, the notification text"),

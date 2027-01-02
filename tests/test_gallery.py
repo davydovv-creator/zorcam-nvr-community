@@ -907,7 +907,9 @@ def test_clip_window_over_the_timelapse(server, cookies):
     plain = request(server, "GET", f"/vid/front/{VIDEO}.mp4", cookie=cookies["bob"])
     assert plain[0] == 200 and "Content-Disposition" not in plain[1]
     dl = request(server, "GET", f"/vid/front/{VIDEO}.mp4?dl=1", cookie=cookies["bob"])
-    assert dl[0] == 200 and dl[1]["Content-Disposition"] == f'attachment; filename="front_{VIDEO}.mp4"'
+    assert dl[0] == 200 and dl[1]["Content-Disposition"] == (
+        f'attachment; filename="Front_door_{VIDEO}.mp4"; filename*=UTF-8\'\'Front%20door_{VIDEO}.mp4'
+    )
     assert request(server, "GET", f"/vid/front/{VIDEO}.mp4?dl=1", cookie=cookies["guest"])[0] == 403
     body = request(server, "GET", "/?tab=all&cam=front", cookie=cookies["bob"])[2]
     assert 'class="tl-modal" hidden' in body and 'class="tl-modal-x"' in body
@@ -1104,6 +1106,9 @@ def test_capture_errors_are_translated():
     assert app.capture_error(st).text("en") == "no frames for 15 s: Connection refused"
     assert app.capture_error(st).text("ru") == t("ru", "capture.stall", seconds=15) + ": Connection refused"
     assert app.capture_error({}) is None
+    st["last_error_msg"]["detail"] = "Error opening rtsp://127.0.0.1:8554/secret-key.sub."
+    assert "secret-key" not in app.capture_error(st).text("en")
+    assert "secret-key" not in app.check_title("frames:secret-key").text("ru")
 
 
 def test_language_is_the_first_section(server, cookies):
@@ -1492,7 +1497,7 @@ def fake_camera(user, password):
 
 def camera_form(port, cookie, **fields):
     page = request(port, "GET", "/camera/new", cookie=cookie)[2]
-    form = {"csrf": csrf_of(page, "/camera/save"), "edit": "", "setup": "", "id": "", "name": "", "rtsp_url": "",
+    form = {"csrf": csrf_of(page, "/camera/save"), "edit": "", "setup": "", "name": "", "rtsp_url": "",
             "rtsp_user": "", "password": "", **fields}
     return request(port, "POST", "/camera/save", urlencode(form), cookie=cookie)
 
@@ -1639,42 +1644,72 @@ def test_add_a_camera_checks_it_first(server, cookies, restore_cameras):
     cam_srv = fake_camera("cam", "right-pass")
     url = f"rtsp://127.0.0.1:{cam_srv.server_address[1]}/live/0/MAIN"
     try:
-        status, _, body = camera_form(server, cookies["admin"], id="garage", name="Garage", rtsp_url=url,
+        status, _, body = camera_form(server, cookies["admin"], name="Garage", rtsp_url=url,
                                       rtsp_user="cam", password="wrong")
         assert status == 400 and t("en", "cam.probe_failed", error="401 Unauthorized") in body
         assert "wrong" not in body and 'name="force"' in body  # the password is not sent back
-        assert app.camera("garage") is None
-        status, headers, _ = camera_form(server, cookies["admin"], id="garage", name="Garage", rtsp_url=url,
+        assert len(app.cameras()) == 2 and 'name="id"' not in body
+        status, headers, _ = camera_form(server, cookies["admin"], name="Garage", rtsp_url=url,
                                          rtsp_user="cam", password="right-pass")
-        assert status == 303 and headers["Location"] == "/settings?tab=cameras&added=garage"
+        assert status == 303
+        key = app.cameras()[-1]["id"]
+        assert headers["Location"] == f"/settings?tab=cameras&added={key}"
     finally:
         cam_srv.shutdown()
         cam_srv.server_close()
-    assert [c["id"] for c in zorcam_config.load_cameras()] == ["front", "yard", "garage"]
-    assert zorcam_config.camera_password("garage") == "right-pass"
+    assert [c["id"] for c in zorcam_config.load_cameras()] == ["front", "yard", key]
+    assert zorcam_config.camera_password(key) == "right-pass"
     assert "right-pass" not in open(zorcam_config.CAMERAS_FILE, encoding="utf-8").read()
     body = request(server, "GET", "/?tab=live", cookie=cookies["admin"])[2]
-    assert 'data-cam="garage"' in body and "Garage" in body  # no gallery restart needed
+    assert f'data-cam="{key}"' in body and "Garage" in body  # no gallery restart needed
     # a new camera is closed to users until admin switches it on for them
-    assert 'data-cam="garage"' not in request(server, "GET", "/?tab=live", cookie=cookies["guest"])[2]
-    body = request(server, "GET", "/settings?tab=cameras&added=garage", cookie=cookies["admin"], headers=RU)[2]
+    assert f'data-cam="{key}"' not in request(server, "GET", "/?tab=live", cookie=cookies["guest"])[2]
+    body = request(server, "GET", headers["Location"], cookie=cookies["admin"], headers=RU)[2]
     assert t("ru", "cams.added_closed", name="Garage") in body
     try:
-        zorcam_users.set_cameras("guest", {"front", "yard", "garage"})
-        assert 'data-cam="garage"' in request(server, "GET", "/?tab=live", cookie=cookies["guest"])[2]
+        zorcam_users.set_cameras("guest", {"front", "yard", key})
+        assert f'data-cam="{key}"' in request(server, "GET", "/?tab=live", cookie=cookies["guest"])[2]
     finally:
         zorcam_users.set_cameras("guest", {"front", "yard"})
 
 
+@pytest.mark.parametrize("headers,lang", [({}, "en"), (RU, "ru")])
+def test_name_only_camera_forms(server, cookies, headers, lang):
+    # [SPEC-006 AC-1] [SPEC-006 AC-4]
+    for path in ("/camera/new", "/camera/new?setup=1", "/camera/yard"):
+        status, _, page = request(server, "GET", path, cookie=cookies["admin"], headers=headers)
+        assert status == 200 and t(lang, "cam.label.name") in page
+        assert "Camera ID" not in page and ">ID " not in page
+        save = page.split('action="/camera/save"', 1)[1].split("</form>", 1)[0]
+        assert 'name="id"' not in save and '>yard<' not in save
+
+
+def test_same_name_and_address_do_not_share_access(server, cookies, restore_cameras, monkeypatch, tmp_path):
+    # [SPEC-006 AC-2] An old form cannot select the new camera's key.
+    monkeypatch.setattr(app, "BASE_DIR", str(tmp_path))
+    fields = dict(id="front", name="Front door", rtsp_url=CAMS[0]["rtsp_url"], force="1")
+    assert camera_form(server, cookies["admin"], **fields)[0] == 303
+    key = app.cameras()[-1]["id"]
+    assert key not in {"front", "yard"} and not app.can_see("guest", "liveviewer", key)
+    assert app.can_see("guest", "liveviewer", "front")
+    (tmp_path / key).mkdir()
+    page = request(server, "GET", f"/camera/{key}", cookie=cookies["admin"])[2]
+    form = {"csrf": csrf_of(page, "/camera/delete"), "id": key}
+    assert request(server, "POST", "/camera/delete", urlencode(form), cookie=cookies["admin"])[0] == 303
+    assert camera_form(server, cookies["admin"], **dict(fields, id=key))[0] == 303
+    assert app.cameras()[-1]["id"] != key and (tmp_path / key).is_dir()
+
+
 def test_camera_form_errors_and_force(server, cookies, restore_cameras):
     status, _, body = camera_form(server, cookies["admin"], id="front", name="", rtsp_url="http://x")
-    assert status == 400 and t("en", "cfg.camera_id_taken") in body and t("en", "cfg.camera_name") in body
+    assert status == 400 and t("en", "cfg.camera_id_taken") not in body and t("en", "cfg.camera_name") in body
     # an unreachable camera can still be saved with "Save anyway"
     status, _, body = camera_form(server, cookies["admin"], id="off", name="Switched off", rtsp_url="rtsp://127.0.0.1:1/x")
     assert status == 400 and t("en", "cam.force") in body
     status, _, _ = camera_form(server, cookies["admin"], id="off", name="Switched off", rtsp_url="rtsp://127.0.0.1:1/x",
                                force="1")
-    assert status == 303 and app.camera("off")["name"] == "Switched off"
+    assert status == 303 and app.camera("off") is None
+    assert app.cameras()[-1]["name"] == "Switched off"
 
 
 def test_second_stream_is_checked_and_shown(server, cookies, restore_cameras, monkeypatch):
@@ -1685,28 +1720,45 @@ def test_second_stream_is_checked_and_shown(server, cookies, restore_cameras, mo
     probed = []
     monkeypatch.setattr(zorcam_config, "probe_camera",
                         lambda url, timeout: probed.append(url) or ("404 Not Found" if url.endswith("/SUB") else None))
-    status, _, body = camera_form(server, cookies["admin"], id="gate", name="Gate", rtsp_url="rtsp://10.0.0.9/MAIN",
+    status, _, body = camera_form(server, cookies["admin"], name="Gate", rtsp_url="rtsp://10.0.0.9/MAIN",
                                   rtsp_sub_url="rtsp://10.0.0.9/SUB")
     assert status == 400 and probed == ["rtsp://10.0.0.9/MAIN", "rtsp://10.0.0.9/SUB"]
     assert html.escape(t("en", "cam.probe_failed", error=t("en", "cam.probe_sub", error="404 Not Found"))) in body
-    status, _, _ = camera_form(server, cookies["admin"], id="gate", name="Gate", rtsp_url="rtsp://10.0.0.9/MAIN",
+    status, _, _ = camera_form(server, cookies["admin"], name="Gate", rtsp_url="rtsp://10.0.0.9/MAIN",
                                rtsp_sub_url="rtsp://10.0.0.9/SUB", force="1")
-    assert status == 303 and app.camera("gate")["rtsp_sub_url"] == "rtsp://10.0.0.9/SUB"
-    states = {"gate": {"state": "streaming", "detector_stream": "main"}, "yard": {"state": "streaming"}}
+    key = app.cameras()[-1]["id"]
+    assert status == 303 and app.camera(key)["rtsp_sub_url"] == "rtsp://10.0.0.9/SUB"
+    states = {key: {"state": "streaming", "detector_stream": "main"}, "yard": {"state": "streaming"}}
     monkeypatch.setattr(app.HEALTH, "capture_status", lambda cam_id: states.get(cam_id))
     _, cam_rows = app.status_rows("en")
     assert ("Detector stream", t("en", "st.stream.main"), "bad", None, "") in cam_rows
     assert sum(r[0] == "Detector stream" for r in cam_rows) == 1  # Yard has no second stream set
-    states["gate"]["detector_stream"] = "sub"
+    states[key]["detector_stream"] = "sub"
     assert ("Detector stream", t("en", "st.stream.sub"), "", None, "") in app.status_rows("en")[1]
+
+
+def test_rename_keeps_archive_and_viewer_access(server, cookies, restore_cameras):
+    # [SPEC-006 AC-2] A rename keeps the viewer, the old files and the download link.
+    url = f"/vid/front/{VIDEO}.mp4?dl=1"
+    before = request(server, "GET", url, cookie=cookies["bob"])
+    assert before[0] == 200
+    page = request(server, "GET", "/camera/front", cookie=cookies["admin"])[2]
+    title = t("ru", "cam.section")
+    data = {"csrf": csrf_of(page, "/camera/save"), "edit": "front", "id": "yard", "name": title}
+    assert request(server, "POST", "/camera/save", urlencode(data), cookie=cookies["admin"])[0] == 303
+    status, headers, body = request(server, "GET", url, cookie=cookies["bob"])
+    assert status == 200 and body == before[2]
+    assert app.camera("front")["name"] == title and app.camera("yard")["name"] == "Yard"
+    assert app.quote(title) in headers["Content-Disposition"] and "front" not in headers["Content-Disposition"]
+    assert request(server, "GET", url, cookie=cookies["guest"])[0] == 403
 
 
 def test_edit_keeps_the_id_and_the_password(server, cookies, restore_cameras):
     zorcam_config.set_camera_password("yard", "old-pass")
     page = request(server, "GET", "/camera/yard", cookie=cookies["admin"])[2]
-    # ID of an existing camera is a row, not a field; the server takes it from "edit" and ignores "id"
+    # Only the hidden edit target carries the key.
     save_form = page[page.index('action="/camera/save"'):page.index('action="/camera/delete"')]
-    assert 'name="id"' not in save_form and '<div class="v">yard</div>' in save_form and "old-pass" not in page
+    assert 'name="id"' not in save_form and '>yard<' not in save_form and 'Camera ID' not in save_form and "old-pass" not in page
     assert '<details class="tips"><summary>' in page and "<details class=\"tips\" open" not in page
     assert 'name="edit" value="yard"' in save_form
     form = {"csrf": csrf_of(page, "/camera/save"), "edit": "yard", "setup": "", "id": "hacked", "name": "Back yard",
@@ -1722,14 +1774,15 @@ def test_new_camera_address_needs_the_password_again(server, cookies, restore_ca
     address in any field the saved password would go to a server of somebody else (the check, go2rtc, PTZ)."""
     probed = []
     monkeypatch.setattr(zorcam_config, "probe_camera", lambda url, timeout: probed.append(url) and None)
-    assert camera_form(server, cookies["admin"], id="gate", name="Gate", rtsp_url="rtsp://Cam.local/MAIN",
+    assert camera_form(server, cookies["admin"], name="Gate", rtsp_url="rtsp://Cam.local/MAIN",
                        rtsp_sub_url="rtsp://cam.local/SUB", onvif_url="http://cam.local:8000/onvif/device_service",
                        rtsp_user="u", password="old-pass")[0] == 303
-    page = request(server, "GET", "/camera/gate", cookie=cookies["admin"])[2]
+    key = app.cameras()[-1]["id"]
+    page = request(server, "GET", f"/camera/{key}", cookie=cookies["admin"])[2]
     csrf = csrf_of(page, "/camera/save")
 
     def edit(password="", **fields):
-        form = {"csrf": csrf, "edit": "gate", "setup": "", "name": "Gate", "rtsp_url": "rtsp://cam.local/MAIN",
+        form = {"csrf": csrf, "edit": key, "setup": "", "name": "Gate", "rtsp_url": "rtsp://cam.local/MAIN",
                 "rtsp_sub_url": "rtsp://cam.local/SUB", "onvif_url": "http://cam.local:8000/onvif/device_service",
                 "rtsp_user": "u", "password": password, **fields}
         del probed[:]
@@ -1740,22 +1793,22 @@ def test_new_camera_address_needs_the_password_again(server, cookies, restore_ca
                     {"onvif_url": "http://evil.example/onvif"}):
         status, _, body = edit(**changed)
         assert status == 400 and again in body and "old-pass" not in body, changed
-        assert probed == [] and zorcam_config.camera_password("gate") == "old-pass", changed
-        assert app.camera("gate")["rtsp_url"] == "rtsp://Cam.local/MAIN"
+        assert probed == [] and zorcam_config.camera_password(key) == "old-pass", changed
+        assert app.camera(key)["rtsp_url"] == "rtsp://Cam.local/MAIN"
     # the same hosts (other path, port and case), the password stays
     status, _, _ = edit(rtsp_url="rtsp://CAM.local:8554/other", force="1", name="Gate 2")
-    assert status == 303 and zorcam_config.camera_password("gate") == "old-pass" and app.camera("gate")["name"] == "Gate 2"
+    assert status == 303 and zorcam_config.camera_password(key) == "old-pass" and app.camera(key)["name"] == "Gate 2"
     # an address for the second stream or ONVIF removed: fewer hosts is fine
     assert edit(rtsp_sub_url="", onvif_url="", force="1")[0] == 303
-    assert zorcam_config.camera_password("gate") == "old-pass"
+    assert zorcam_config.camera_password(key) == "old-pass"
     # a new host with a password typed in: saved, and the typed one is used
     status, _, _ = edit("new-pass", rtsp_url="rtsp://other.local/MAIN", rtsp_sub_url="", onvif_url="")
     assert status == 303 and probed == ["rtsp://u:new-pass@other.local/MAIN"]
-    assert zorcam_config.camera_password("gate") == "new-pass"
-    assert app.camera("gate")["rtsp_url"] == "rtsp://other.local/MAIN"
+    assert zorcam_config.camera_password(key) == "new-pass"
+    assert app.camera(key)["rtsp_url"] == "rtsp://other.local/MAIN"
     # no login or nothing saved: there is no password to give away
     assert edit(rtsp_url="rtsp://third.local/MAIN", rtsp_user="", force="1")[0] == 303
-    assert zorcam_config.camera_password("gate") == ""
+    assert zorcam_config.camera_password(key) == ""
 
 
 def test_delete_a_camera(server, cookies, restore_cameras, tmp_path, monkeypatch):
@@ -1876,8 +1929,8 @@ def test_setup_wizard(server, fresh_install):
     assert t("en", "setup.ready") in page and 'href="/camera/new?setup=1"' in page
     page = request(server, "GET", "/camera/new?setup=1", cookie=session)[2]
     assert t("en", "cam.tips_title") in page and 'name="setup" value="1"' in page
-    assert '<details class="tips"><summary>' in page and 'name="id" value=""' in page  # a new camera: ID is editable
-    assert f'<div class="k">{t("en", "cam.label.id")}</div>' in page
+    assert '<details class="tips"><summary>' in page and 'name="id"' not in page
+    assert "Camera ID" not in page
     assert f'<div class="k">{t("en", "cam.label.name")}</div>' in page
     assert 'placeholder="rtsp://192.168.1.50:554/live/0/MAIN"' in page  # the example in grey inside the field
     # dimmer than a typed value
@@ -1885,7 +1938,7 @@ def test_setup_wizard(server, fresh_install):
     assert f'placeholder="{t("en", "cam.password_none")}"' in page
     assert f'<span class="sub">{t("en", "cam.hint.rtsp_user")}</span>' in page  # grey, on the phone too
     assert 'name="rtsp_user" value="admin"' in page and "ZORCAM_CAMERA_PASSWORD" not in page
-    form = {"csrf": csrf_of(page, "/camera/save"), "edit": "", "setup": "1", "id": "gate", "name": "Gate",
+    form = {"csrf": csrf_of(page, "/camera/save"), "edit": "", "setup": "1", "name": "Gate",
             "rtsp_url": "rtsp://127.0.0.1:1/gate", "rtsp_user": "", "password": "", "force": "1"}
     status, headers, _ = request(server, "POST", "/camera/save", urlencode(form), cookie=session)
     assert status == 303 and headers["Location"] == "/setup/cameras"
@@ -2103,11 +2156,12 @@ def test_no_external_ip_setting(server, cookies):
 
 def test_login_without_password_means_no_authentication(server, cookies, restore_cameras):
     """The login is prefilled with admin; saved without a password, the camera is used without authentication."""
-    status, _, _ = camera_form(server, cookies["admin"], id="porch", name="Porch", rtsp_url="rtsp://127.0.0.1:1/p",
+    status, _, _ = camera_form(server, cookies["admin"], name="Porch", rtsp_url="rtsp://127.0.0.1:1/p",
                                rtsp_user="admin", password="", force="1")
     assert status == 303
-    assert zorcam_config.camera_password("porch") == ""
-    assert zorcam_config.rtsp_url(app.camera("porch")) == "rtsp://127.0.0.1:1/p"
+    cam = app.cameras()[-1]
+    assert zorcam_config.camera_password(cam["id"]) == ""
+    assert zorcam_config.rtsp_url(cam) == "rtsp://127.0.0.1:1/p"
     body = request(server, "GET", "/settings?tab=cameras", cookie=cookies["admin"])[2]
     assert 'Porch<span class="sub">127.0.0.1</span>' in body  # only the host under the name, on the phone too
 
@@ -2146,10 +2200,11 @@ def test_motion_notifications_toggle_per_camera(server, cookies, restore_cameras
     page = request(server, "GET", "/camera/new", cookie=cookies["admin"])[2]
     assert '<input type="checkbox" class="switch" name="notify_motion" value="yes" checked>' in page
     assert app.camera("front")["notify_motion"] is True  # cameras.json without the field: on
-    status, _, _ = camera_form(server, cookies["admin"], id="quiet", name="Quiet", rtsp_url="rtsp://127.0.0.1:1/q",
+    status, _, _ = camera_form(server, cookies["admin"], name="Quiet", rtsp_url="rtsp://127.0.0.1:1/q",
                                force="1")  # the switch is off: the form does not send notify_motion
-    assert status == 303 and app.camera("quiet")["notify_motion"] is False
-    page = request(server, "GET", "/camera/quiet", cookie=cookies["admin"])[2]
+    quiet = app.cameras()[-1]["id"]
+    assert status == 303 and app.camera(quiet)["notify_motion"] is False
+    page = request(server, "GET", f"/camera/{quiet}", cookie=cookies["admin"])[2]
     assert 'name="notify_motion" value="yes">' in page  # shown off
     sent = []
     monkeypatch.setattr(app, "_last_push", {})
@@ -2157,16 +2212,16 @@ def test_motion_notifications_toggle_per_camera(server, cookies, restore_cameras
     monkeypatch.setattr(app.PUSH, "send_all", lambda message, log, user_ids=None: (sent.append(message), (1, 1))[1])
     logged = []
     monkeypatch.setattr(app, "log", logged.append)
-    for cam in ("quiet", "front", "front"):
+    for cam in (quiet, "front", "front"):
         body = json.dumps({"name": "20260926_120000_000", "camera": cam})
         assert request(server, "POST", "/internal/motion", body, headers=motion_headers())[0] == 200
     time.sleep(0.3)
     assert [m({"lang": "en"})["body"] for m in sent] == ["Front door, 12:00:00"]
     # every decision is in the gallery log: why a notification did not come
     motion = sorted(line for line in logged if line.startswith("motion push"))
-    assert motion[0] == "motion push front: delivered to 1 of 1 subscriptions"
-    assert motion[1].startswith("motion push front: skipped (motion_cooldown, ")
-    assert motion[2] == "motion push quiet: skipped (motion notifications are off for the camera)"
+    assert "motion push front: delivered to 1 of 1 subscriptions" in motion
+    assert any(line.startswith("motion push front: skipped (motion_cooldown, ") for line in motion)
+    assert f"motion push {quiet}: skipped (motion notifications are off for the camera)" in motion
 
 
 def test_camera_recording_settings(server, cookies, restore_cameras):
@@ -2176,12 +2231,12 @@ def test_camera_recording_settings(server, cookies, restore_cameras):
         assert f'<input type="checkbox" class="switch" name="{key}" value="yes" checked>' in page
     for key, value in (("clip_seconds", "10"), ("videos_days", "5"), ("frames_days", "10")):
         assert t("ru", "cam.label." + key) in page and f'name="{key}" value="{value}" inputmode="numeric"' in page
-    status, _, body = camera_form(server, cookies["admin"], id="rec", name="Rec", rtsp_url="rtsp://127.0.0.1:1/r",
+    status, _, body = camera_form(server, cookies["admin"], name="Rec", rtsp_url="rtsp://127.0.0.1:1/r",
                                   force="1", clip_seconds="500")
     assert status == 400 and t("en", "cfg.clip_seconds") in body
-    status, _, _ = camera_form(server, cookies["admin"], id="rec", name="Rec", rtsp_url="rtsp://127.0.0.1:1/r",
+    status, _, _ = camera_form(server, cookies["admin"], name="Rec", rtsp_url="rtsp://127.0.0.1:1/r",
                                force="1", save_frames="yes", clip_seconds="20", videos_days="30", frames_days="2")
-    cam = app.camera("rec")
+    cam = app.cameras()[-1]
     assert status == 303 and cam["save_videos"] is False and cam["save_frames"] is True
     assert (cam["clip_seconds"], cam["videos_days"], cam["frames_days"]) == (20, 30, 2)
 
@@ -2201,22 +2256,23 @@ def test_recording_fields_are_inactive_while_their_switch_is_off(server, cookies
             assert re.search(rf'name="{key}"[^>]* data-needs="{switch}"[ >]', page), key
     # both switches are on for a new camera: every field is active; there is no video mode or resolution any more
     assert page.count(" disabled") == 0 and page.count('field off"') == 0
-    status, _, body = camera_form(server, cookies["admin"], id="rec", name="Rec", rtsp_url="rtsp://127.0.0.1:1/r",
+    status, _, body = camera_form(server, cookies["admin"], name="Rec", rtsp_url="rtsp://127.0.0.1:1/r",
                                   force="1", save_frames="yes", frames_interval="0")
     assert status == 400 and t("en", "cfg.frames_interval") in body
-    status, _, _ = camera_form(server, cookies["admin"], id="rec", name="Rec", rtsp_url="rtsp://127.0.0.1:1/r",
+    status, _, _ = camera_form(server, cookies["admin"], name="Rec", rtsp_url="rtsp://127.0.0.1:1/r",
                                force="1", save_videos="yes", save_frames="yes", clip_seconds="20",
                                videos_days="30", frames_interval="30", frames_days="2")
-    assert status == 303 and app.camera("rec")["frames_interval"] == 30
+    cam_id = app.cameras()[-1]["id"]
+    assert status == 303 and app.camera(cam_id)["frames_interval"] == 30
     # both switches off: the browser sends none of the inactive fields, the saved values stay
-    page = request(server, "GET", "/camera/rec", cookie=cookies["admin"])[2]
-    form = {"csrf": csrf_of(page, "/camera/save"), "edit": "rec", "setup": "", "id": "rec", "name": "Rec",
+    page = request(server, "GET", f"/camera/{cam_id}", cookie=cookies["admin"])[2]
+    form = {"csrf": csrf_of(page, "/camera/save"), "edit": cam_id, "setup": "", "name": "Rec",
             "rtsp_url": "rtsp://127.0.0.1:1/r", "rtsp_user": "", "password": "", "force": "1"}
     assert request(server, "POST", "/camera/save", urlencode(form), cookie=cookies["admin"])[0] == 303
-    cam = app.camera("rec")
+    cam = app.camera(cam_id)
     assert cam["save_videos"] is False and cam["save_frames"] is False
     assert [cam[k] for keys in RECORDING_FIELDS.values() for k in keys] == [20, 30, 30, 2]
-    page = request(server, "GET", "/camera/rec", cookie=cookies["admin"])[2]
+    page = request(server, "GET", f"/camera/{cam_id}", cookie=cookies["admin"])[2]
     for switch, keys in RECORDING_FIELDS.items():
         for key in keys:
             assert re.search(rf'name="{key}"[^>]* data-needs="{switch}" disabled[ >]', page), key
@@ -2595,12 +2651,14 @@ def test_onvif_search_fills_the_camera_form(server, cookies, restore_cameras, mo
     assert 'name="rtsp_sub_url" value="rtsp://127.0.0.1:554/stream2?ch=1"' in body
     assert t("en", "onvif.found", main="1920×1080", sub="640×360") in body
     token = re.search(r'name="onvif" value="([^"]+)"', body).group(1)
-    cam_id = re.search(r'name="id" value="([^"]+)"', body).group(1)
-    assert cam_id == "cam1" and app.CAMERA_ADMIN.onvif_password(token) == "secret"
-    save = {"csrf": csrf_of(body, "/camera/save"), "edit": "", "setup": "", "onvif": token, "id": cam_id,
+    assert 'name="id"' not in body and "Camera ID" not in body
+    assert app.CAMERA_ADMIN.onvif_password(token) == "secret"
+    save = {"csrf": csrf_of(body, "/camera/save"), "edit": "", "setup": "", "onvif": token,
             "name": "Hall cam", "rtsp_url": "rtsp://127.0.0.1:554/stream1", "rtsp_sub_url": "", "rtsp_user": "admin",
             "password": "", "force": "1"}
     assert request(server, "POST", "/camera/save", urlencode(save), cookie=cookies["admin"])[0] == 303
+    cam_id = app.cameras()[-1]["id"]
+    assert cam_id != "cam1"
     assert app.camera(cam_id)["rtsp_url"] == "rtsp://127.0.0.1:554/stream1"
     assert zorcam_config.camera_password(cam_id) == "secret" and app.CAMERA_ADMIN.onvif_password(token) == ""
     form["xaddr"] = "http://8.8.8.8/onvif/device_service"  # only the home network
@@ -2793,7 +2851,8 @@ def test_yandex_smart_home_link_devices_and_motion(server, tunnel, cookies, tmp_
         ya.send(*ya.outbox.get_nowait())
         assert calls[-1][2]["payload"]["devices"][0]["properties"][0]["state"]["value"] == "not_detected"
         assert state("front") == "not_detected"
-        assert "HTTP 202" in request(server, "GET", "/yandex", cookie=cookies["admin"])[2]
+        page = request(server, "GET", "/yandex", cookie=cookies["admin"])[2]
+        assert "HTTP 202" in page and "Front door" in page and "front not_detected" not in page
 
         # unlink from Yandex: the tokens are gone
         assert request(tunnel, "POST", "/yandex/v1.0/user/unlink", "{}", headers=bearer)[0] == 200

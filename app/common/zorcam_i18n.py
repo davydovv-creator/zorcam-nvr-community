@@ -745,7 +745,6 @@ STRINGS = {
     "onvif.err.address": {"en": "not a home network address", "ru": "адрес не из домашней сети"},
     "onvif.password_kept": {"en": "the password entered for ONVIF", "ru": "пароль, введённый для ONVIF"},
     "cam.edit_title": {"en": "Camera {name}", "ru": "Камера {name}"},
-    "cam.label.id": {"en": "Camera ID", "ru": "ID камеры"},
     "cam.label.name": {"en": "Camera name", "ru": "Название камеры"},
     "cam.label.rtsp_url": {"en": "RTSP address", "ru": "RTSP-адрес"},
     "cam.label.rtsp_user": {"en": "Login", "ru": "Логин"},

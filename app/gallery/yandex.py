@@ -59,7 +59,7 @@ class Yandex:
         self.codes = {}  # хеш кода -> {"exp", "redirect_uri", "user"}; только в памяти: живут 10 минут
         self.episodes = episodes.Episodes(HOLD)  # active — камеры, о которых Яндексу сказано «движение»
         self.outbox = queue.Queue(maxsize=100)
-        self.last_result = ""
+        self.last_result = None
 
     # ------------------------------------------------------------ хранение
     def _load(self):
@@ -244,10 +244,12 @@ class Yandex:
             with urllib.request.urlopen(req, timeout=15) as resp:
                 result = f"HTTP {resp.status}"
         except urllib.error.HTTPError as e:
-            result = f"HTTP {e.code} {e.read(300).decode(errors='replace')}"
+            # A callback error body may echo the internal device key.
+            result = f"HTTP {e.code}"
         except (urllib.error.URLError, OSError) as e:
             result = f"no connection ({getattr(e, 'reason', e)})"
-        self.last_result = f"{time.strftime('%d.%m %H:%M:%S')} {cam_id} {value}: {result}"
+        with self.lock:
+            self.last_result = (cam_id, f"{time.strftime('%d.%m %H:%M:%S')} {value}: {result}")
         self.log(f"yandex: {cam_id} motion {value} -> {result}")
 
     def loop(self):

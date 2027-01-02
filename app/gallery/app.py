@@ -67,7 +67,7 @@ except ImportError as e:
 
 DEBUG = os.environ.get("ZORCAM_DEBUG") == "1"  # app/debug.sh on
 CHILD_ENV = {k: v for k, v in os.environ.items() if k != "NOTIFY_SOCKET"}  # иначе systemctl шлёт свой статус в наш сокет
-VERSION = "0.6.0"  # номер релиза; меняется вместе с CHANGELOG.md и тегом X.Y.Z
+VERSION = "0.6.1"  # номер релиза; меняется вместе с CHANGELOG.md и тегом X.Y.Z
 
 
 def installed_build():
@@ -1846,6 +1846,8 @@ def capture_error(st):
         return None
     reason = Msg.from_dict(data.get("reason"))
     detail = data.get("detail")
+    if detail:
+        detail = re.sub(re.escape(zorcam_config.LOCAL_RTSP) + r"[A-Za-z0-9_-]+(?:\.sub)?", "RTSP", detail)
     return Msg("capture.with_detail", reason=reason, detail=detail) if detail else reason
 
 
@@ -1864,7 +1866,7 @@ def check_title(key):
     """Название проверки: frames:<id> — «<название камеры>: детектор движения», остальные — check.<ключ>."""
     if key.startswith("frames:"):
         cam = camera(key[len("frames:"):])
-        return Msg("check.frames_of", name=cam["name"] if cam else key[len("frames:"):])
+        return Msg("check.frames_of", name=cam["name"]) if cam else Msg("st.frames")
     return Msg("check." + key)
 
 
@@ -2775,7 +2777,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(length))
         self.send_header("Cache-Control", cache)
         if filename:
-            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            fallback = re.sub(r"[^A-Za-z0-9._-]", "_", filename)
+            self.send_header("Content-Disposition",
+                             f'attachment; filename="{fallback}"; filename*=UTF-8\'\'{quote(filename, safe="")}')
         if partial:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         self.end_headers()
@@ -3060,8 +3064,11 @@ class Handler(BaseHTTPRequestHandler):
             if kind == "vid":
                 # ?dl=1 — «Скачать» в окне ролика над Timelapse: файлом, а не в плеере браузера
                 dl = parse_qs(parsed.query).get("dl") == ["1"]
-                self.send_file(fpath, "video/mp4",
-                               filename=re.sub(r"[^A-Za-z0-9._-]", "_", f"{cam_id}_{name}") if dl else None)
+                filename = None
+                if dl:
+                    title = (camera(cam_id) or {}).get("name") or t(self.lang, "cam.section")
+                    filename = re.sub(r"[^\w. -]", "_", f"{title}_{name}")
+                self.send_file(fpath, "video/mp4", filename=filename)
                 return
             media = watch_media(cam_id, video_dir, name, ARCHIVE.video_meta(video_dir, name), self.lang)
             if parse_qs(parsed.query).get("frag") == ["1"]:  # окно ролика над Timelapse: только плеер, без страницы

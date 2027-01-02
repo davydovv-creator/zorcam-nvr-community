@@ -1,6 +1,6 @@
 """Camera setup, settings pages and ONVIF discovery for authenticated administrators."""
 
-import re
+import os
 import secrets
 import shutil
 import threading
@@ -15,9 +15,9 @@ from gallery_forms import HOST_INPUT, LIVE_URL, banner, post_button, settings_ur
 from zorcam_html import cat, h, trusted
 from zorcam_i18n import Msg, t
 
-CAMERA_FORM_KEYS = [k for k, *_ in zorcam_config.CAMERA_FIELDS]
-CAMERA_SWITCHES = [k for k, _d, typ, _desc in zorcam_config.CAMERA_FIELDS if typ is bool]
-CAMERA_DEFAULTS = {k: d for k, d, *_ in zorcam_config.CAMERA_FIELDS}
+CAMERA_FORM_FIELDS = [field for field in zorcam_config.CAMERA_FIELDS if field[0] != "id"]
+CAMERA_SWITCHES = [k for k, _d, typ, _desc in CAMERA_FORM_FIELDS if typ is bool]
+CAMERA_DEFAULTS = {k: d for k, d, *_ in CAMERA_FORM_FIELDS}
 # Dependent inputs are active only when their switch is on.
 CAMERA_NEEDS = {
     "clip_seconds": "save_videos",
@@ -215,11 +215,16 @@ class CameraAdmin:
         """Return hosts of main and supplemental streams of configured cameras."""
         return {urlparse(c.get(k) or "").hostname for c in self.cameras() for k in ("rtsp_url", "rtsp_sub_url")} - {None}
 
-    def suggest_camera_id(self, host):
-        """Suggest an unused camera ID based on its address."""
-        taken = {c["id"] for c in self.cameras()}
-        base = "cam" + re.sub(r"[^0-9A-Za-z]", "", host.rsplit(".", 1)[-1] or host)[:20]
-        return next(i for i in [base] + [f"{base}-{n}" for n in range(2, 100)] if i not in taken)
+    def new_camera_id(self, cameras):
+        """Keep new streams separate from existing credentials and retained recordings."""
+        reserved = {zorcam_config.password_key(c["id"]) for c in cameras}
+        reserved.update(zorcam_config.read_secrets())
+        while True:
+            key = "cam" + secrets.token_hex(12)
+            if zorcam_config.password_key(key) not in reserved and not any(
+                os.path.lexists(path) for path in self.recording_dirs(key)
+            ):
+                return key
 
     def render_onvif_page(self, lang, csrf, devices, setup=False, subnet="", error=None):
         """Show discovered cameras, configured hosts and the additional subnet form."""
@@ -314,9 +319,9 @@ class CameraAdmin:
         """Render camera settings, preserving validation details without returning passwords."""
         errors = errors or {}
         values = form or (
-            {k: zorcam_config.format_value(cam[k]) for k in CAMERA_FORM_KEYS}
+            {k: zorcam_config.format_value(cam[k]) for k in CAMERA_DEFAULTS}
             if cam
-            else {k: zorcam_config.format_value(d) for k, d, *_ in zorcam_config.CAMERA_FIELDS}
+            else {k: zorcam_config.format_value(d) for k, d in CAMERA_DEFAULTS.items()}
         )
         parts = []
         if errors:
@@ -345,7 +350,7 @@ class CameraAdmin:
                 )
             )
         fields = []
-        for key, _default, typ, _desc in zorcam_config.CAMERA_FIELDS:
+        for key, _default, typ, _desc in CAMERA_FORM_FIELDS:
             value = values.get(key, "")
             hint = h("span", t(lang, "cam.hint." + key), class_="sub") if "cam.hint." + key in i18n.STRINGS else ""
             if typ is bool:
@@ -364,11 +369,6 @@ class CameraAdmin:
                         ),
                         class_="row field",
                     )
-                )
-                continue
-            if key == "id" and cam:  # The recording directories keep the original ID.
-                fields.append(
-                    h("div", h("div", t(lang, "cam.label.id"), hint, class_="k"), h("div", cam["id"], class_="v"), class_="row")
                 )
                 continue
             err = errors.get(key)
@@ -583,14 +583,14 @@ class CameraAdmin:
         # Keep existing values for fields that are omitted or disabled in the form.
         raw = {
             k: form[k][0].strip() if k in form else zorcam_config.format_value(old[k] if old else CAMERA_DEFAULTS[k])
-            for k in CAMERA_FORM_KEYS
+            for k in CAMERA_DEFAULTS
         }
         for key in CAMERA_SWITCHES:  # An unchecked switch is not submitted.
             if key == "enabled" and key not in form:  # The setup form can omit the enabled switch.
                 continue
             raw[key] = "yes" if "yes" in form.get(key, []) else "no"
-        if old:
-            raw["id"] = old["id"]  # Existing recordings refer to the ID.
+        # Only the existing edit target or this device may assign the storage key.
+        raw["id"] = old["id"] if old else self.new_camera_id(cams)
         token = form.get("onvif", [""])[0]
         cam, errors = zorcam_config.validate_camera(raw, [c["id"] for c in cams if c is not old])
         if errors:
@@ -656,8 +656,8 @@ class CameraAdmin:
         if urlparse(xaddr).scheme not in ("http", "https") or not onvif.local_host(host):
             request.send_error(400)
             return
-        values = {k: zorcam_config.format_value(d) for k, d, *_ in zorcam_config.CAMERA_FIELDS}
-        values.update(id=self.suggest_camera_id(host), rtsp_user=user, name=name[:40])
+        values = {k: zorcam_config.format_value(d) for k, d in CAMERA_DEFAULTS.items()}
+        values.update(rtsp_user=user, name=name[:40])
         try:
             found = onvif.camera_streams(xaddr, user, password)
         except onvif.OnvifError as e:
